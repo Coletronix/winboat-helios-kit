@@ -60,7 +60,6 @@ preflight() {
   command -v python3 >/dev/null || die "python3 is required"
   command -v git >/dev/null || die "git is required"
   command -v docker >/dev/null || die "Docker is required (WinBoat's Docker setup)"
-  ensure_yaml
   docker info >/dev/null 2>&1 || die "can't talk to Docker as $(id -un). Is the Docker service running and are you in the 'docker' group?"
   docker compose version >/dev/null 2>&1 || die "the Docker Compose plugin is required ('docker compose')"
   [ -e /dev/kvm ] || die "/dev/kvm is missing: enable virtualization (VT-x/AMD-V) in the BIOS"
@@ -449,9 +448,12 @@ while [ $# -gt 0 ]; do
     --vram-gb) VRAM_MIB=$(( $2 * 1024 )); shift ;;
     --resolution) RESOLUTION=$2; shift ;;
     --yes|-y) YES=1 ;;
-    -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;
   esac
   shift
 done
+command -v python3 >/dev/null || die "python3 is required"
+command -v git >/dev/null || die "git is required"
+ensure_yaml
 "cmd_$CMD"
