@@ -96,6 +96,8 @@ with the builder's own test certificate, and Windows' test-signing mode gets tur
   games) next to the game's `.exe` often makes them much faster. It logs to `%TEMP%\flipshim.log`; delete the
   dll to undo. **Don't use it with online games that have anti-cheat.** Those usually refuse to run in a VM anyway.
 - Edge and Chrome use the GPU for WebGL. WebGPU falls back to software.
+- **Intel graphics: Direct3D 12 doesn't work yet.** Windows refuses the device because Intel's Linux Vulkan
+  driver lacks some 96-bit texture formats that Direct3D 12 requires. Direct3D 11, OpenGL and Vulkan work.
 - OpenCL isn't included (its driver, CLVK, isn't built by the kit yet).
 
 ## If something goes wrong

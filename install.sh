@@ -363,7 +363,8 @@ cmd_finish() {
     recreate "final display setup"
   fi
   bold "Done."
-  info "Looking Glass: run 'winboat-lg'. Scroll Lock captures/releases mouse and keyboard."
+  local key; key=$(sed -n 's/^escapeKey=KEY_//p' "$HOME/.config/looking-glass/client.ini" 2>/dev/null | head -1)
+  info "Looking Glass: run 'winboat-lg'. ${key:-SCROLLLOCK} captures/releases mouse and keyboard."
   info "Note: opening WinBoat apps (RDP) takes over the Windows session; Looking Glass shows the"
   info "desktop again after you close them and run 'Return to Looking Glass' on the Windows desktop."
   if command -v winboat-lg >/dev/null || [ -x "$HOME/.local/bin/winboat-lg" ]; then
