@@ -1,0 +1,37 @@
+diff --color -ruN qa/target/i386/kvm/kvm.c qb/target/i386/kvm/kvm.c
+--- a/target/i386/kvm/kvm.c	2026-12-12 06:57:21.166766710 -0500
++++ b/target/i386/kvm/kvm.c	2026-12-12 06:57:21.186382866 -0500
+@@ -3589,6 +3589,33 @@
+     }
+ 
+     /*
++     * winboat/helios: every virtio-gpu blob map/unmap adds or removes a
++     * subregion of the RAM-backed hostmem BAR, so KVM deletes and re-creates
++     * the surrounding hostmem-background memslots. With the default
++     * SLOT_ZAP_ALL quirk each memslot deletion invalidates every SPTE of the
++     * VM (fast zap of all roots), so all vCPUs re-fault their whole working
++     * set afterwards: a 2-20ms ioctl plus a VM-wide stall that showed up as
++     * 20-40ms frame hitches whenever any guest process created or released a
++     * mapped GPU allocation. Zap only the deleted slot's SPTEs instead.
++     * HELIOS_KVM_SLOT_ZAP_ALL=1 keeps the quirk.
++     */
++    {
++        const char *keep_zap_all = getenv("HELIOS_KVM_SLOT_ZAP_ALL");
++        if (!(keep_zap_all && keep_zap_all[0] == '1')) {
++            ret = kvm_check_extension(s, KVM_CAP_DISABLE_QUIRKS2);
++            if (ret & KVM_X86_QUIRK_SLOT_ZAP_ALL) {
++                ret = kvm_vm_enable_cap(s, KVM_CAP_DISABLE_QUIRKS2, 0,
++                                        KVM_X86_QUIRK_SLOT_ZAP_ALL);
++                if (ret < 0) {
++                    warn_report("failed to disable KVM_X86_QUIRK_SLOT_ZAP_ALL");
++                } else {
++                    info_report("helios: KVM_X86_QUIRK_SLOT_ZAP_ALL disabled");
++                }
++            }
++        }
++    }
++
++    /*
+      * Most x86 CPUs in current use have self-snoop, so honoring guest PAT is
+      * preferable.  As well, the bochs video driver bug which motivated making
+      * this a default-enabled quirk in KVM was fixed long ago.

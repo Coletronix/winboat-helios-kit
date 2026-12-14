@@ -1,0 +1,6 @@
+# Builds never go into git. './install.sh bundle' puts them in a prebuilt kit:
+/host/prebuilt/
+/guest/prebuilt/
+/tools/pylib/
+/dist/
+/VERSION

@@ -1,0 +1,19 @@
+# Source revisions the kit builds from. Read by install.sh (Linux side) and
+# guest/Build.ps1 (Windows side). The host image's own pins (qemu-helios,
+# virglrenderer, venus-protocol) are the ARGs at the top of host/Dockerfile.
+#
+# Looking Glass: Windows display driver (IDD) and the Linux viewer.
+LOOKINGGLASS_REPO=https://github.com/Coletronix/LookingGlass.git
+LOOKINGGLASS_REF=955d493facff254ae9d246ceeb3690357eaaaa83
+# Helios GPU driver, plus its scripts that pin DXVK, vkd3d-proton, Mesa,
+# venus-protocol and winboat-devenv (ci/windows/local/Get-PinnedSources.ps1).
+HELIOS_REPO=https://github.com/Coletronix/helios.git
+HELIOS_REF=72cd1a81cba7f93b10e8c49346057786307c416c
+# IVSHMEM driver (Red Hat-signed), the package Looking Glass's own CI uses.
+IVSHMEM_URL=https://dl.quantum2.xyz/ivshmem.tar.gz
+IVSHMEM_SYS_SHA256=416c73f68f1bdaf10bdd86f2c29c62370edbdd9d3aeb109cb618eccfd050a45d
+IVSHMEM_CAT_SHA256=40cc6242b8bf05600e5361b81ec4f5150b23bfdcbab538b68e406f8ac57e979d
+IVSHMEM_INF_SHA256=e41554a07eee128aee07cebdd2423dcfcde45e3868e2ae90f7ba8caf52af8f1c
+# PyYAML (pure Python), fetched only if python3 has no yaml module.
+PYYAML_REPO=https://github.com/yaml/pyyaml.git
+PYYAML_REF=6.0.2

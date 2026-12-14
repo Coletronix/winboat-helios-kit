@@ -1,0 +1,547 @@
+diff --git a/src/d3d11/d3d11_context_imm.cpp b/src/d3d11/d3d11_context_imm.cpp
+index b321e97..622d562 100644
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -1688,6 +1688,57 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D11ImmediateContext::HeliosThrottleCsThread() {
++    // On Helios, D3D11 presents go through the WDDM present DDI rather than
++    // DXVK's swap chain, so DXVK's frame-latency wait never runs and nothing
++    // stops the application thread from recording frames faster than the CS
++    // thread can turn them into Vulkan/Venus commands. Measured: an uncapped
++    // 1000-draw loop queued ~10k frames (~2 GiB of pinned dynamic-buffer
++    // slices, a new 64 MiB host-visible chunk -- and a VM-wide blob-map stall
++    // -- every ~170 ms, and seconds of input latency). Bound the backlog to
++    // the last N explicit flushes (presents and app Flush() calls), like
++    // DXVK's own maxFrameLatency does on its swap chain path.
++    static const uint32_t maxAhead = [] {
++      std::string v = env::getEnvVar("DXVK_HELIOS_MAX_FLUSHES_AHEAD");
++      if (!v.empty()) {
++        int n = std::atoi(v.c_str());
++        if (n >= 0 && n < 16)
++          return uint32_t(n);
++      }
++      return 3u;
++    }();
++
++    if (!maxAhead)
++      return;
++
++    const uint64_t index = m_heliosCsFlushCount++;
++    m_heliosCsFlushRing[index % m_heliosCsFlushRing.size()] = m_csSeqNum;
++
++    if (index >= maxAhead) {
++      uint64_t target = m_heliosCsFlushRing[(index - maxAhead) % m_heliosCsFlushRing.size()];
++      static const bool log = env::getEnvVar("DXVK_HELIOS_MEMLOG") == "1"
++        || GetFileAttributesA("C:\\ProgramData\\Helios\\memlog.on") != INVALID_FILE_ATTRIBUTES;
++      if (unlikely(log)) {
++        auto t0 = dxvk::high_resolution_clock::now();
++        SynchronizeCsThread(target);
++        auto us = std::chrono::duration_cast<std::chrono::microseconds>(
++          dxvk::high_resolution_clock::now() - t0).count();
++        if (us >= 8000) {
++          auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++            std::chrono::system_clock::now().time_since_epoch()).count();
++          char ts[32];
++          std::snprintf(ts, sizeof(ts), "%02u:%02u:%02u.%03u ",
++            unsigned(ms / 3600000 % 24), unsigned(ms / 60000 % 60),
++            unsigned(ms / 1000 % 60), unsigned(ms % 1000));
++          Logger::info(str::format(ts, "Helios throttle: waited ", us / 1000, "ms for CS thread"));
++        }
++      } else {
++        SynchronizeCsThread(target);
++      }
++    }
++  }
++
++
+   void D3D11ImmediateContext::ThrottleAllocation() {
+     DxvkStagingBufferStats stats = GetStagingMemoryStatistics();
+ 
+@@ -1699,8 +1750,23 @@ namespace dxvk {
+       // wait for the GPU to go fully idle in case of a large allocation.
+       ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
+ 
++      auto heliosT0 = dxvk::high_resolution_clock::now();
+       m_device->waitForFence(*m_stagingBufferFence, stats.allocatedTotal -
+         stats.allocatedSinceLastReset - D3D11Initializer::MaxMemoryInFlight);
++      auto heliosUs = std::chrono::duration_cast<std::chrono::microseconds>(
++        dxvk::high_resolution_clock::now() - heliosT0).count();
++      static const bool heliosLog = env::getEnvVar("DXVK_HELIOS_MEMLOG") == "1"
++        || GetFileAttributesA("C:\\ProgramData\\Helios\\memlog.on") != INVALID_FILE_ATTRIBUTES;
++      if (unlikely(heliosLog && heliosUs >= 4000)) {
++        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
++          std::chrono::system_clock::now().time_since_epoch()).count();
++        char ts[32];
++        std::snprintf(ts, sizeof(ts), "%02u:%02u:%02u.%03u ",
++          unsigned(ms / 3600000 % 24), unsigned(ms / 60000 % 60),
++          unsigned(ms / 1000 % 60), unsigned(ms % 1000));
++        Logger::info(str::format(ts, "Helios staging throttle: waited ", heliosUs / 1000,
++          "ms, in flight ", stagingMemoryInFlight >> 20, "MB"));
++      }
+     } else if (stats.allocatedSinceLastReset >= D3D11Initializer::MaxMemoryPerSubmission) {
+       // Flush somewhat aggressively if there's a lot of memory in flight
+       ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
+@@ -1756,6 +1822,13 @@ namespace dxvk {
+       m_flushReason = "Explicit Flush";
+ 
+     ExecuteFlush(GpuFlushType::ExplicitFlush, hEvent, true);
++
++    // Helios: bound the app->CS backlog at API flushes only (every present
++    // reaches DXVK as one, via the DDI forwarder). Internal explicit flushes
++    // (staging-memory throttling, fence signal/wait) must not count: during
++    // upload-heavy frames they come every few MiB and would serialize the
++    // app thread against the CS thread mid-frame.
++    HeliosThrottleCsThread();
+   }
+ 
+ 
+diff --git a/src/d3d11/d3d11_context_imm.h b/src/d3d11/d3d11_context_imm.h
+index 4dc81e7..4d544bf 100644
+--- a/src/d3d11/d3d11_context_imm.h
++++ b/src/d3d11/d3d11_context_imm.h
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <array>
++
+ #include "../util/util_time.h"
+ 
+ #include "../util/sync/sync_signal.h"
+@@ -274,6 +276,13 @@ namespace dxvk {
+     DxvkSubmitStatus        m_submitStatus;
+ 
+     uint64_t                m_flushSeqNum = 0ull;
++
++    // Helios: CS sequence numbers of the most recent explicit flushes, used
++    // to bound how far the application thread may run ahead of the CS thread.
++    std::array<uint64_t, 16> m_heliosCsFlushRing = { };
++    uint64_t                m_heliosCsFlushCount = 0ull;
++
++    void HeliosThrottleCsThread();
+     GpuFlushTracker         m_flushTracker;
+ 
+     Rc<sync::Fence>         m_stagingBufferFence;
+diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
+index cbcc3c6..e543dff 100644
+--- a/src/d3d11/d3d11_swapchain.cpp
++++ b/src/d3d11/d3d11_swapchain.cpp
+@@ -628,7 +628,22 @@ namespace dxvk {
+ 
+   void D3D11SwapChain::SyncFrameLatency() {
+     // Wait for the sync event so that we respect the maximum frame latency
++    static const bool heliosLog = env::getEnvVar("DXVK_HELIOS_MEMLOG") == "1";
++    auto hl0 = dxvk::high_resolution_clock::now();
+     m_frameLatencySignal->wait(m_frameId - GetActualFrameLatency());
++    if (unlikely(heliosLog)) {
++      static uint64_t sN = 0, sWaitUs = 0, sMaxUs = 0;
++      static auto sT0 = hl0;
++      auto hl1 = dxvk::high_resolution_clock::now();
++      uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(hl1 - hl0).count();
++      sN++; sWaitUs += us; sMaxUs = std::max(sMaxUs, us);
++      if (hl1 - sT0 >= std::chrono::seconds(1)) {
++        Logger::info(str::format("Helios latency: frames=", sN, "/s syncWaitAvg=", sWaitUs / std::max<uint64_t>(sN, 1),
++          "us max=", sMaxUs, "us frameId=", m_frameId, " signaled=", m_frameLatencySignal->value(),
++          " maxLatency=", GetActualFrameLatency()));
++        sN = sWaitUs = sMaxUs = 0; sT0 = hl1;
++      }
++    }
+ 
+     m_frameLatencySignal->setCallback(m_frameId, [this,
+       cFrameId           = m_frameId,
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index e22a1c7..9dfe67f 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -10,6 +10,8 @@
+ 
+ namespace dxvk {
+ 
++  extern std::atomic<int64_t> g_heliosLive[4];
++
+   namespace {
+     // Default ON. Helios shared resources are always KMT-only: the UMD is the
+     // only thing that hosts this engine, and it used to force
+@@ -35,6 +37,7 @@ namespace dxvk {
+     const D3D11_HELIOS_CREATE_INFO*   pHeliosCreate)
+   : m_interface(pInterface), m_device(pDevice), m_dimension(Dimension), m_desc(*pDesc),
+     m_11on12(p11on12Info ? *p11on12Info : D3D11_ON_12_RESOURCE_INFO()), m_dxgiUsage(DxgiUsage) {
++    g_heliosLive[1]++;
+     DXGI_VK_FORMAT_MODE   formatMode   = GetFormatMode();
+     DXGI_VK_FORMAT_INFO   formatInfo   = m_device->LookupFormat(m_desc.Format, formatMode);
+     DXGI_VK_FORMAT_FAMILY formatFamily = m_device->LookupFamily(m_desc.Format, formatMode);
+@@ -429,6 +432,7 @@ namespace dxvk {
+ 
+ 
+   D3D11CommonTexture::~D3D11CommonTexture() {
++    g_heliosLive[1]--;
+     // Helios: unenroll from the staged-refresh set. The set holds an Rc on
+     // enrolled images, so without this a dead producer's imports get
+     // zombie-refreshed (full-image copy + failed slot lookup per command
+diff --git a/src/d3d11/d3d11_view_srv.cpp b/src/d3d11/d3d11_view_srv.cpp
+index 14d1c01..2a9777c 100644
+--- a/src/d3d11/d3d11_view_srv.cpp
++++ b/src/d3d11/d3d11_view_srv.cpp
+@@ -5,6 +5,8 @@
+ #include "d3d11_view_srv.h"
+ 
+ namespace dxvk {
++
++  extern std::atomic<int64_t> g_heliosLive[4];
+   
+   D3D11ShaderResourceView::D3D11ShaderResourceView(
+           D3D11Device*                      pDevice,
+@@ -13,6 +15,7 @@ namespace dxvk {
+   : D3D11DeviceChild<ID3D11ShaderResourceView1>(pDevice),
+     m_resource(pResource), m_desc(*pDesc), m_d3d10(this),
+     m_destructionNotifier(this) {
++    g_heliosLive[2]++;
+     ResourceAddRefPrivate(m_resource);
+ 
+     D3D11_COMMON_RESOURCE_DESC resourceDesc;
+@@ -189,6 +192,7 @@ namespace dxvk {
+   
+   
+   D3D11ShaderResourceView::~D3D11ShaderResourceView() {
++    g_heliosLive[2]--;
+     m_destructionNotifier.Notify();
+ 
+     ResourceReleasePrivate(m_resource);
+diff --git a/src/dxvk/dxvk_access.cpp b/src/dxvk/dxvk_access.cpp
+index d900c02..837975e 100644
+--- a/src/dxvk/dxvk_access.cpp
++++ b/src/dxvk/dxvk_access.cpp
+@@ -11,6 +11,12 @@ namespace dxvk {
+   DxvkObjectTracker::~DxvkObjectTracker() {
+     // List should be empty unless something bad has already happened
+     clear();
++
++    // Free the list chain iteratively rather than through recursive
++    // unique_ptr destruction, which can overflow the stack for long chains.
++    auto list = std::move(m_head);
++    while (list)
++      list = std::move(list->next);
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index e174bc4..0e5eb92 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -10,6 +10,52 @@
+ 
+ namespace dxvk {
+ 
++  // Helios diag: live object counters (0=paged resources, 1=D3D11 textures, 2=SRVs)
++  std::atomic<int64_t> g_heliosLive[4] = { };
++
++  // Helios: every host-visible chunk allocation becomes a guest blob map
++  // (QEMU memory-region transaction, ~30-50ms with virtio-gpu stalled) and
++  // every free an unmap (RCU-synchronized). Keep empty mapped chunks around
++  // much longer than DXVK's default (4 chunks) so high-rate dynamic/constant
++  // buffer traffic does not churn chunks; budget pressure and the 20s idle
++  // timer still free them. DXVK_HELIOS_MAPPED_UNUSED_CHUNKS overrides the
++  // multiplier, DXVK_HELIOS_MEMLOG=1 logs chunk allocs/frees with reasons.
++  static bool heliosMappedIdleFree() {
++    static const bool value = env::getEnvVar("DXVK_HELIOS_MAPPED_IDLE_FREE") == "1";
++    return value;
++  }
++
++  static uint32_t heliosMappedUnusedChunks() {
++    static const uint32_t value = [] {
++      std::string v = env::getEnvVar("DXVK_HELIOS_MAPPED_UNUSED_CHUNKS");
++      if (!v.empty()) {
++        int n = std::atoi(v.c_str());
++        if (n >= 1 && n <= 1024)
++          return uint32_t(n);
++      }
++      return 16u;
++    }();
++    return value;
++  }
++
++  static bool heliosMemLog() {
++    static const bool value = env::getEnvVar("DXVK_HELIOS_MEMLOG") == "1"
++      || GetFileAttributesA("C:\\ProgramData\\Helios\\memlog.on") != INVALID_FILE_ATTRIBUTES;
++    return value;
++  }
++
++  // UTC wall-clock stamp for memlog lines, to line them up with host logs.
++  static std::string heliosStamp() {
++    auto now = std::chrono::system_clock::now().time_since_epoch();
++    auto ms  = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
++    char buf[32];
++    std::snprintf(buf, sizeof(buf), "%02u:%02u:%02u.%03u ",
++      unsigned(ms / 3600000 % 24), unsigned(ms / 60000 % 60),
++      unsigned(ms / 1000 % 60), unsigned(ms % 1000));
++    return buf;
++  }
++
++
+   void DxvkMemoryChunk::addAllocation(DxvkResourceAllocation* allocation) {
+     allocation->m_nextInChunk = allocationList;
+ 
+@@ -440,6 +486,13 @@ namespace dxvk {
+       list->~StorageList();
+       list = next;
+     }
++
++    // Free the pool chain iteratively. The default unique_ptr chain teardown
++    // recurses once per 1023-object pool; after a large allocation burst
++    // (seen on Helios: ~21k pools) that overflowed the stack at exit.
++    auto pool = std::move(m_pool);
++    while (pool)
++      pool = std::move(pool->next);
+   }
+ 
+ 
+@@ -910,7 +963,12 @@ namespace dxvk {
+         if (!memory.memory)
+           continue;
+ 
+-        mapDeviceMemory(memory, allocationInfo.properties);
++        // Helios: a failed map (e.g. after device loss) is an allocation
++        // failure; throwing here unwinds through the Rust DDI forwarder.
++        if (!mapDeviceMemory(memory, allocationInfo.properties)) {
++          freeDeviceMemory(type, memory);
++          continue;
++        }
+         return createAllocation(type, memory, allocationInfo);
+       }
+ 
+@@ -944,7 +1002,10 @@ namespace dxvk {
+       memory = allocateDeviceMemory(type, requirements.size, next);
+ 
+       if (likely(memory.memory != VK_NULL_HANDLE)) {
+-        mapDeviceMemory(memory, allocationInfo.properties);
++        if (!mapDeviceMemory(memory, allocationInfo.properties)) {
++          freeDeviceMemory(type, memory);
++          continue;
++        }
+         return createAllocation(type, memory, allocationInfo);
+       }
+     }
+@@ -1775,7 +1836,10 @@ namespace dxvk {
+     if (!chunk.memory)
+       return false;
+ 
+-    mapDeviceMemory(chunk, properties);
++    if (!mapDeviceMemory(chunk, properties)) {
++      freeDeviceMemory(type, chunk);
++      return false;
++    }
+ 
+     // If we expect the application to require more memory in the
+     // future, increase the chunk size for subsequent allocations.
+@@ -1783,6 +1847,13 @@ namespace dxvk {
+      && pool.nextChunkSize <= type.stats.memoryAllocated / 2u)
+       pool.nextChunkSize *= 2u;
+ 
++    if (unlikely(heliosMemLog())) {
++      Logger::info(str::format(heliosStamp(), "Helios memlog: new chunk type=", type.index,
++        " pool=", (&pool == &type.mappedPool) ? "mapped" : "device",
++        " size=", chunk.size >> 20, "MB req=", requiredSize >> 10, "KB allocated=",
++        type.stats.memoryAllocated >> 20, "MB used=", type.stats.memoryUsed >> 20, "MB"));
++    }
++
+     // Add the newly created chunk to the pool
+     uint32_t chunkIndex = pool.pageAllocator.addChunk(chunk.size);
+ 
+@@ -2012,7 +2083,7 @@ namespace dxvk {
+     VkDeviceSize maxUnusedMemory = pool.maxChunkSize;
+ 
+     if (&pool == &type.mappedPool)
+-      maxUnusedMemory *= 4u;
++      maxUnusedMemory *= heliosMappedUnusedChunks();
+ 
+     // Factor current memory allocation into the decision to free chunks
+     VkDeviceSize heapBudget = type.heap->memoryBudget;
+@@ -2045,7 +2116,13 @@ namespace dxvk {
+ 
+       // Free chunks that have not been used in some time, but only free
+       // one chunk per iteration. Reset the timer if we already freed one.
+-      if (!shouldFree && time != high_resolution_clock::time_point()) {
++      // Helios: not for mapped chunks within the unused allowance above. Each
++      // free is a guest blob unmap (a VM-wide memory-region transaction, a
++      // 30ms+ hitch), and a game that idles a chunk for 20s usually needs it
++      // again soon after (seen in Unigine Heaven: an idle free mid-run, then a
++      // re-map). DXVK_HELIOS_MAPPED_IDLE_FREE=1 restores the timer.
++      if (!shouldFree && time != high_resolution_clock::time_point()
++       && (&pool != &type.mappedPool || heliosMappedIdleFree())) {
+         if (chunk.unusedTime == high_resolution_clock::time_point() || chunkFreed)
+           chunk.unusedTime = time;
+         else
+@@ -2053,6 +2130,16 @@ namespace dxvk {
+       }
+ 
+       if (shouldFree) {
++        if (unlikely(heliosMemLog())) {
++          Logger::info(str::format(heliosStamp(), "Helios memlog: free chunk type=", type.index,
++            " pool=", (&pool == &type.mappedPool) ? "mapped" : "device",
++            " size=", chunk.memory.size >> 20, "MB next=", pool.nextChunkSize >> 20,
++            "MB unused=", unusedMemory >> 20, "MB maxUnused=", maxUnusedMemory >> 20,
++            "MB req=", allocationSize == VkDeviceSize(-1) ? -1ll : (long long)(allocationSize >> 20),
++            "MB heapAlloc=", heapAllocated >> 20, "MB budget=", heapBudget >> 20,
++            "MB idle=", time != high_resolution_clock::time_point() && chunk.unusedTime != high_resolution_clock::time_point()
++              ? std::chrono::duration_cast<std::chrono::milliseconds>(time - chunk.unusedTime).count() : -1ll, "ms"));
++        }
+         freeDeviceMemory(type, chunk.memory);
+         heapAllocated -= chunk.memory.size;
+ 
+@@ -2083,12 +2170,12 @@ namespace dxvk {
+   }
+ 
+ 
+-  void DxvkMemoryAllocator::mapDeviceMemory(
++  bool DxvkMemoryAllocator::mapDeviceMemory(
+           DxvkDeviceMemory&     memory,
+           VkMemoryPropertyFlags properties) {
+     if (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+       if (memory.mapPtr)
+-        return;
++        return true;
+ 
+       auto vk = m_device->vkd();
+ 
+@@ -2096,8 +2183,10 @@ namespace dxvk {
+         memory.memory, 0, memory.size, 0, &memory.mapPtr);
+ 
+       if (vr != VK_SUCCESS) {
+-        throw DxvkError(str::format("Failed to map Vulkan memory: ", vr,
++        Logger::err(str::format("Failed to map Vulkan memory: ", vr,
+           "\n  size: ", memory.size, " bytes"));
++        memory.mapPtr = nullptr;
++        return false;
+       }
+ 
+       if (m_device->config().zeroMappedMemory)
+@@ -2108,7 +2197,7 @@ namespace dxvk {
+         reinterpret_cast<uintptr_t>(memory.mapPtr) + memory.size - 1u));
+     } else {
+       if (!memory.mapPtr)
+-        return;
++        return true;
+ 
+       auto vk = m_device->vkd();
+       vk->vkUnmapMemory(vk->device(), memory.memory);
+@@ -2119,6 +2208,8 @@ namespace dxvk {
+ 
+       memory.mapPtr = nullptr;
+     }
++
++    return true;
+   }
+ 
+ 
+@@ -2558,6 +2649,7 @@ namespace dxvk {
+           DxvkPagedResource*          resource) {
+     std::lock_guard lock(m_resourceMutex);
+     m_resourceMap.emplace(resource->cookie(), resource);
++    g_heliosLive[0]++;
+   }
+ 
+ 
+@@ -2565,6 +2657,7 @@ namespace dxvk {
+           DxvkPagedResource*          resource) {
+     std::lock_guard lock(m_resourceMutex);
+     m_resourceMap.erase(resource->cookie());
++    g_heliosLive[0]--;
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index 47dadaf..3716e23 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -1536,7 +1536,7 @@ namespace dxvk {
+             VkDeviceSize          minSize,
+             VkDeviceSize          maxSize) const;
+ 
+-    void mapDeviceMemory(
++    bool mapDeviceMemory(
+             DxvkDeviceMemory&     memory,
+             VkMemoryPropertyFlags properties);
+ 
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index 57f2289..f776b8d 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -3,6 +3,16 @@
+ #include "dxvk_queue.h"
+ 
+ namespace dxvk {
++
++  extern std::atomic<int64_t> g_heliosLive[4];
++
++  // Helios diagnostics (DXVK_HELIOS_MEMLOG=1): once per second, log finish-queue
++  // throughput/backlog and how long retirement waits take.
++  static bool heliosQueueLog() {
++    static const bool value = env::getEnvVar("DXVK_HELIOS_MEMLOG") == "1"
++      || GetFileAttributesA("C:\\ProgramData\\Helios\\memlog.on") != INVALID_FILE_ATTRIBUTES;
++    return value;
++  }
+   
+   DxvkSubmissionQueue::DxvkSubmissionQueue(DxvkDevice* device, const DxvkQueueCallback& callback)
+   : m_device        (device),
+@@ -323,8 +333,33 @@ namespace dxvk {
+           if (entry.latency.tracker)
+             entry.latency.tracker->notifyGpuExecutionBegin(entry.latency.frameId);
+ 
++          auto hw0 = dxvk::high_resolution_clock::now();
+           status = vk->vkWaitSemaphores(vk->device(), &waitInfo, ~0ull);
+           hostRetired = (status == VK_SUCCESS);
++          if (unlikely(heliosQueueLog())) {
++            static uint64_t sN = 0, sWaitUs = 0, sMaxWaitUs = 0, sMaxDepth = 0, sPresents = 0;
++            static auto sT0 = dxvk::high_resolution_clock::now();
++            auto hw1 = dxvk::high_resolution_clock::now();
++            uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(hw1 - hw0).count();
++            uint64_t depth; { std::lock_guard<dxvk::mutex> l(m_mutex); depth = m_finishQueue.size(); }
++            sN++; sWaitUs += us; sMaxWaitUs = std::max(sMaxWaitUs, us); sMaxDepth = std::max(sMaxDepth, depth);
++            if (hw1 - sT0 >= std::chrono::seconds(1)) {
++              auto h0 = m_device->m_objects.memoryManager().getMemoryStats(0);
++              auto h1 = m_device->m_objects.memoryManager().getMemoryStats(1);
++              auto heliosMs = std::chrono::duration_cast<std::chrono::milliseconds>(
++                std::chrono::system_clock::now().time_since_epoch()).count();
++              char heliosTs[32];
++              std::snprintf(heliosTs, sizeof(heliosTs), "%02u:%02u:%02u.%03u ",
++                unsigned(heliosMs / 3600000 % 24), unsigned(heliosMs / 60000 % 60),
++                unsigned(heliosMs / 1000 % 60), unsigned(heliosMs % 1000));
++              Logger::info(str::format(heliosTs, "Helios queue: retired=", sN, "/s waitAvg=", sWaitUs / std::max<uint64_t>(sN, 1),
++                "us waitMax=", sMaxWaitUs, "us finishDepthMax=", sMaxDepth, " submitDepth=", m_submitQueue.size(),
++                " heap0 used/alloc=", h0.memoryUsed >> 20, "/", h0.memoryAllocated >> 20,
++                "MB heap1 used/alloc=", h1.memoryUsed >> 20, "/", h1.memoryAllocated >> 20, "MB live res/tex/srv=",
++                g_heliosLive[0].load(), "/", g_heliosLive[1].load(), "/", g_heliosLive[2].load()));
++              sN = sWaitUs = sMaxWaitUs = sMaxDepth = 0; sT0 = hw1;
++            }
++          }
+ 
+           if (entry.latency.tracker && status == VK_SUCCESS)
+             entry.latency.tracker->notifyGpuExecutionEnd(entry.latency.frameId);
+diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
+index f9d1e98..ac10166 100644
+--- a/src/vulkan/vulkan_loader.cpp
++++ b/src/vulkan/vulkan_loader.cpp
+@@ -55,6 +55,12 @@ namespace dxvk::vk {
+   }
+ 
+   PFN_vkVoidFunction LibraryLoader::sym(VkInstance instance, const char* name) const {
++    // Helios: no Vulkan loader could be loaded (e.g. vulkan-1.dll blocked in a
++    // sandboxed browser GPU process). LibraryFn's member initializers resolve
++    // every entry point through here before DxvkInstance can report the
++    // failure, so a null loader must yield null entry points, not a crash.
++    if (!m_getInstanceProcAddr)
++      return nullptr;
+     return m_getInstanceProcAddr(instance, name);
+   }
+ 
+@@ -80,6 +86,8 @@ namespace dxvk::vk {
+   
+   
+   PFN_vkVoidFunction DeviceLoader::sym(const char* name) const {
++    if (!m_getDeviceProcAddr)
++      return nullptr;
+     return m_getDeviceProcAddr(m_device, name);
+   }
+   

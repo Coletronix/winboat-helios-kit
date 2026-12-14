@@ -1,0 +1,40 @@
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 81faf1a..7c25051 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -175,6 +175,35 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+    vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
+    vkr_device_memory_budget_clamp_properties(&physical_dev->memory_properties, NULL);
+ 
++   /* NVIDIA's Linux driver caps DEVICE_LOCAL|HOST_VISIBLE (ReBAR) allocations
++    * at ~1.25 GiB per process, counting imports.  The VMM imports every
++    * guest-mapped blob into its own VkDevice to map it, so all guests share
++    * that one budget and vkMapMemory fails with EINVAL once it is used up.
++    * Optionally hide host visibility on device-local types so clients fall
++    * back to system-memory host-visible types, which have no such cap.
++    */
++   const char *hide_dl_hv = getenv("VKR_HIDE_DEVICE_LOCAL_HOST_VISIBLE");
++   if (hide_dl_hv && hide_dl_hv[0] == '1') {
++      VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
++      bool have_sysmem_hv = false;
++      for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
++         const VkMemoryPropertyFlags f = props->memoryTypes[i].propertyFlags;
++         if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
++             !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++            have_sysmem_hv = true;
++      }
++      for (uint32_t i = 0; have_sysmem_hv && i < props->memoryTypeCount; i++) {
++         VkMemoryPropertyFlags *f = &props->memoryTypes[i].propertyFlags;
++         if ((*f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++             (*f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
++            vkr_log("hiding host visibility of device-local memory type %u", i);
++            *f &= ~(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++         }
++      }
++   }
++
+    /* XXX When a VkMemoryType has VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, we
+     * assume any VkDeviceMemory with the memory type can be made external and
+     * be exportable.  That is incorrect but is what we have to live with with

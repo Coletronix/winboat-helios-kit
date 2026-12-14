@@ -1,0 +1,70 @@
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -204,6 +204,67 @@
+       }
+    }
+ 
++   /* Integrated (UMA) GPUs can report every memory type DEVICE_LOCAL and
++    * HOST_VISIBLE (e.g. ANV on non-LLC Intel: DL|HV|COHERENT and
++    * DL|HV|CACHED, nothing device-local-only).  Guest consumers that key
++    * behaviour off "device-local and not host-visible" then misbehave: the
++    * Helios KMD and DXVK place shared GPU-tiled images in a host-visible
++    * type, and dxvk-helios treats host-visible imports as linear GDI staging
++    * surfaces, reading tiled images at a 256-byte pitch (garbled icons/text).
++    *
++    * VKR_UMA_SPLIT_HOST_VISIBLE=1 makes such a device look like a discrete
++    * GPU without ReBAR:
++    *  - non-coherent host-visible types become device-local only.  Venus
++    *    clients cannot use them as host-visible anyway (guest mappings are
++    *    always coherent; the guest Venus driver already strips HOST_VISIBLE
++    *    from them), and they give the guest the device-local,
++    *    non-host-visible type it expects for GPU resources;
++    *  - coherent host-visible types lose DEVICE_LOCAL, so device-local
++    *    requests land in the type above and only CPU-visible allocations
++    *    (staging, rings, GDI surfaces) are host-visible.
++    * The host still allocates from the same real types, so nothing changes
++    * for the host driver.  It only applies when there is no device-local-only
++    * type and at least one non-coherent host-visible type to turn into one.
++    */
++   const char *uma_split = getenv("VKR_UMA_SPLIT_HOST_VISIBLE");
++   if (uma_split && uma_split[0] == '1') {
++      VkPhysicalDeviceMemoryProperties *props = &physical_dev->memory_properties;
++      bool have_device_local_only = false;
++      bool have_noncoherent_visible = false;
++      for (uint32_t i = 0; i < props->memoryTypeCount; i++) {
++         const VkMemoryPropertyFlags f = props->memoryTypes[i].propertyFlags;
++         if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++             !(f & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT)))
++            have_device_local_only = true;
++         if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++             (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
++             !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
++            have_noncoherent_visible = true;
++      }
++      for (uint32_t i = 0; !have_device_local_only && have_noncoherent_visible &&
++                           i < props->memoryTypeCount; i++) {
++         VkMemoryPropertyFlags *f = &props->memoryTypes[i].propertyFlags;
++         if (!(*f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
++            continue;
++         if (*f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) {
++            vkr_log("UMA: reporting coherent host-visible memory type %u without "
++                    "DEVICE_LOCAL", i);
++            *f &= ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++         } else if (*f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
++            vkr_log("UMA: reporting non-coherent host-visible memory type %u as "
++                    "device-local only", i);
++            *f &= ~(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                    VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++         }
++      }
++   }
++
++   for (uint32_t i = 0; i < physical_dev->memory_properties.memoryTypeCount; i++) {
++      vkr_log("memory type %u: heap %u flags 0x%x", i,
++              physical_dev->memory_properties.memoryTypes[i].heapIndex,
++              physical_dev->memory_properties.memoryTypes[i].propertyFlags);
++   }
++
+    /* XXX When a VkMemoryType has VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, we
+     * assume any VkDeviceMemory with the memory type can be made external and
+     * be exportable.  That is incorrect but is what we have to live with with

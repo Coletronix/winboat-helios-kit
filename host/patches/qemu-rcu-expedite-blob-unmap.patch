@@ -1,0 +1,85 @@
+diff --color -ruN a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+--- a/hw/display/virtio-gpu-virgl.c	2026-12-12 04:03:13.325043714 -0500
++++ b/hw/display/virtio-gpu-virgl.c	2026-12-12 04:03:13.358494027 -0500
+@@ -14,6 +14,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/error-report.h"
+ #include "qemu/iov.h"
++#include "qemu/rcu.h"
+ #include "trace.h"
+ #include "hw/virtio/virtio.h"
+ #include "hw/virtio/virtio-gpu.h"
+@@ -330,6 +331,13 @@
+ 
+         vmr->mapping_state = VIRTIO_GPU_MR_UNMAP_STARTED;
+ 
++        /*
++         * Command processing stays suspended until the MR is finalized from
++         * an RCU callback.  Without expediting, QEMU polls the grace period
++         * every 10ms for up to 50ms, stalling the whole GPU on every unmap.
++         */
++        rcu_expedite();
++
+         /* memory region owns self res->mr object and frees it by itself */
+         memory_region_del_subregion(&b->hostmem, mr);
+         object_unparent(OBJECT(vmr));
+diff --color -ruN a/include/qemu/rcu.h b/include/qemu/rcu.h
+--- a/include/qemu/rcu.h	2026-12-12 04:03:13.324168285 -0500
++++ b/include/qemu/rcu.h	2026-12-12 04:03:13.358301939 -0500
+@@ -119,6 +119,8 @@
+ }
+ 
+ void synchronize_rcu(void);
++/* Ask the next grace periods to complete promptly (kick readers now). */
++void rcu_expedite(void);
+ 
+ /*
+  * Reader thread registration.
+diff --color -ruN a/util/rcu.c b/util/rcu.c
+--- a/util/rcu.c	2026-12-12 04:03:13.323308574 -0500
++++ b/util/rcu.c	2026-12-12 04:03:13.358238010 -0500
+@@ -32,6 +32,7 @@
+ #include "qemu/thread.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/lockable.h"
++#include "qemu/timer.h"
+ #if defined(CONFIG_MALLOC_TRIM)
+ #include <malloc.h>
+ #endif
+@@ -50,6 +51,13 @@
+ 
+ QemuEvent rcu_gp_event;
+ static int in_drain_call_rcu;
++
++/*
++ * Deadline (get_clock() ns) until which grace periods are forced right away
++ * instead of being polled every 10ms.  Set by rcu_expedite() for callers
++ * that block on an RCU callback (e.g. virtio-gpu blob unmapping).
++ */
++static int64_t rcu_expedite_until;
+ static int rcu_call_count;
+ static QemuMutex rcu_registry_lock;
+ static QemuMutex rcu_sync_lock;
+@@ -96,7 +104,8 @@
+          */
+         if (!forced &&
+             (qatomic_read(&rcu_call_count) >= RCU_CALL_MIN_SIZE ||
+-             sleeps >= 5 || qatomic_read(&in_drain_call_rcu))) {
++             sleeps >= 5 || qatomic_read(&in_drain_call_rcu) ||
++             get_clock() < qatomic_read(&rcu_expedite_until))) {
+             forced = true;
+ 
+             QLIST_FOREACH(index, &registry, node) {
+@@ -171,6 +180,12 @@
+     QLIST_SWAP(&registry, &qsreaders, node);
+ }
+ 
++void rcu_expedite(void)
++{
++    /* Force grace periods for the next 100ms; harmless if over-applied. */
++    qatomic_set(&rcu_expedite_until, get_clock() + 100 * SCALE_MS);
++}
++
+ void synchronize_rcu(void)
+ {
+     QEMU_LOCK_GUARD(&rcu_sync_lock);

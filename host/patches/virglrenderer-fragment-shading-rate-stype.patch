@@ -1,0 +1,25 @@
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index e9d347f..1305c68 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -950,6 +950,20 @@ vkr_dispatch_vkGetPhysicalDeviceFragmentShadingRatesKHR(
+    vn_replace_vkGetPhysicalDeviceFragmentShadingRatesKHR_args_handle(args);
+    args->ret = vk->GetPhysicalDeviceFragmentShadingRatesKHR(
+       args->physicalDevice, args->pFragmentShadingRateCount, args->pFragmentShadingRates);
++
++   /* Drivers may overwrite whole elements: RADV copies in a struct whose sType
++    * is VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_PROPERTIES_KHR.
++    * The reply encoder asserts on the sType, which kills this context's render
++    * worker (e.g. every D3D12 device creation through vkd3d-proton). The guest
++    * sent valid elements with no pNext, so restore those header fields.
++    */
++   if (args->pFragmentShadingRates && args->pFragmentShadingRateCount) {
++      for (uint32_t i = 0; i < *args->pFragmentShadingRateCount; i++) {
++         args->pFragmentShadingRates[i].sType =
++            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR;
++         args->pFragmentShadingRates[i].pNext = NULL;
++      }
++   }
+ }
+ 
+ static void
