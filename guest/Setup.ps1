@@ -154,16 +154,26 @@ function Build-FromSource {
     }
 }
 
+function Invoke-Native([scriptblock]$Command) {
+    # Windows PowerShell 5.1 turns a native program's redirected stderr into a terminating
+    # error under 'Stop'. These tools print warnings there (LGIddInstall: "Access is denied"
+    # removing an old driver's key), so collect it as text instead.
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { return (& $Command 2>&1 | ForEach-Object { "$_" }) -join "`r`n" } finally { $ErrorActionPreference = $old }
+}
+
 function Install-LookingGlass {
     Log 'Installing the IVSHMEM driver (shared memory for Looking Glass)'
-    $out = & pnputil.exe /add-driver (Join-Path $Prebuilt 'LookingGlass\ivshmem\ivshmem.inf') /install 2>&1 | Out-String
+    $out = Invoke-Native { & pnputil.exe /add-driver (Join-Path $Prebuilt 'LookingGlass\ivshmem\ivshmem.inf') /install }
     Log $out.Trim()
 
     Log 'Installing the Looking Glass display driver'
     if (Test-Path -LiteralPath (Join-Path $LgDir 'LGIddInstall.exe')) {
-        & sc.exe stop LGIddHelper 2>&1 | Out-Null
+        Invoke-Native { & sc.exe stop LGIddHelper } | Out-Null
         Start-Sleep -Seconds 2
-        & (Join-Path $LgDir 'LGIddInstall.exe') uninstall 2>&1 | Out-Null
+        $out = Invoke-Native { & (Join-Path $LgDir 'LGIddInstall.exe') uninstall }
+        Log ("Removed the previous Looking Glass display driver: " + $out.Trim())
     }
     New-Item -ItemType Directory -Force $LgDir | Out-Null
     Copy-Item -Force (Join-Path $Prebuilt 'LookingGlass\*') $LgDir -Exclude 'ivshmem'
@@ -190,7 +200,7 @@ function Install-LookingGlass {
     # devices), so check its exit code and that the device exists; retry once.
     foreach ($attempt in 1, 2) {
         Push-Location $LgDir
-        try { $out = & .\LGIddInstall.exe install 2>&1 | Out-String; $code = $LASTEXITCODE } finally { Pop-Location }
+        try { $out = Invoke-Native { & .\LGIddInstall.exe install }; $code = $LASTEXITCODE } finally { Pop-Location }
         Log ("LGIddInstall exit code {0}: {1}" -f $code, $out.Trim())
         $dev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains 'Root\LGIdd' }
         if ($dev) { break }
