@@ -258,6 +258,8 @@ stage_guest() {
     printf '[display]\r\nResolution=%s\r\n' "$RESOLUTION"
     # Where Windows saves its build for reuse (WinBoat shares the home folder as \\host.lan\Data).
     printf '[build]\r\nId=%s\r\nSaveTo=\\\\host.lan\\Data\\%s\r\n' "$GUEST_BUILD_ID" "$(sed 's|/|\\|g' <<<"${GUEST_BUILT#"$HOME"/}")"
+    # Windows writes this file when its part is done.
+    printf '[setup]\r\nDoneFile=\\\\host.lan\\Data\\%s\\done.txt\r\n' "$(sed 's|/|\\|g' <<<"${GUEST_STAGE#"$HOME"/}")"
     # WinBoat's Windows account, for automatic sign-in (Looking Glass needs a signed-in session).
     # Setup.cmd deletes the password line from its copy after using it.
     printf '[account]\r\nUsername=%s\r\nPassword=%s\r\n' "$(sed -n 1p <<<"$creds")" "$(sed -n 2p <<<"$creds")"
@@ -265,8 +267,6 @@ stage_guest() {
   chmod 600 "$GUEST_STAGE/settings.ini"
   GUEST_PREBUILT=$prebuilt
 }
-
-shm_sig() { head -c 4096 "$SHM" 2>/dev/null | sha256sum | cut -c1-16; }
 
 recreate() {
   bold "Restarting the WinBoat container ($1)"
@@ -322,7 +322,6 @@ cmd_install() {
   "${PATCH[@]}" apply --compose "$COMPOSE" --image "$IMAGE" --vendor "$VENDOR" --render-node "$RENDER" \
     --vram-mib "$VRAM_MIB" --bootstrap "$([ $rerun = 1 ] && echo N || echo Y)" --nvidia-cdi "$NV_CDI" --nvidia-uuid "$NV_UUID" \
     --shm "$SHM" --spice-port "$SPICE_PORT"
-  local base; base=$(shm_sig)
   if [ $rerun = 1 ]; then
     recreate "new settings"
     stage_guest
@@ -347,8 +346,10 @@ cmd_install() {
   info "3. Click 'Yes' on the admin prompt and follow the window."
   echo
   bold "Waiting for Windows to finish (Ctrl+C to stop waiting; then run './install.sh finish' later)..."
-  while [ "$(shm_sig)" = "$base" ]; do sleep 10; done
-  info "Windows reports the Looking Glass display is up."
+  # A file Windows writes at the end. (Watching the shared memory isn't enough: a Looking
+  # Glass display driver left over from an earlier install writes to it at every boot.)
+  while [ ! -f "$GUEST_STAGE/done.txt" ]; do sleep 10; done
+  info "Windows reports that its part is done."
   sleep 20
   cmd_finish
 }

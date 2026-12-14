@@ -227,6 +227,11 @@ function Finish-Setup {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Set-Content -LiteralPath (Join-Path $Root 'done.txt') -Value (Get-Date -Format o)
     Remove-Item -LiteralPath (Join-Path $env:PUBLIC 'Desktop\WinBoat Helios setup.txt') -ErrorAction SilentlyContinue
+    # Tell the Linux side (install.sh waits for this file).
+    $done = Get-Setting 'DoneFile'
+    if ($done) {
+        try { Set-Content -LiteralPath $done -Value (Get-Date -Format o) } catch { Log "Could not write ${done}: $($_.Exception.Message)" }
+    }
     Log 'All done. Back on Linux, the installer finishes by itself (or run ./install.sh finish).'
 }
 

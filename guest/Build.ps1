@@ -174,7 +174,9 @@ if (-not (Test-Path -LiteralPath $toolset) -or -not $spectre) {
     if (-not (Test-Path -LiteralPath $toolset)) { throw 'The WindowsUserModeDriver10.0 toolset is still missing' }
 }
 $msbuild = "$bt\MSBuild\Current\Bin\amd64\MSBuild.exe"
-Invoke-Checked $msbuild @((Join-Path $Lg 'idd\LGIdd.sln'), '/t:Build', '/p:Configuration=Release', '/p:Platform=x64', "/m:$Jobs", '/nodeReuse:false', '/v:m', '/nologo')
+# LGIddHelper stamps its version with `$(Git) describe`.
+$git = (Get-Command git.exe).Source
+Invoke-Checked $msbuild @((Join-Path $Lg 'idd\LGIdd.sln'), "/p:Git=$git", '/t:Build', '/p:Configuration=Release', '/p:Platform=x64', "/m:$Jobs", '/nodeReuse:false', '/v:m', '/nologo')
 $release = Join-Path $Lg 'idd\x64\Release'
 $lgOut = Join-Path $Out 'LookingGlass'
 if (Test-Path -LiteralPath $lgOut) { Remove-Item -LiteralPath $lgOut -Recurse -Force }
