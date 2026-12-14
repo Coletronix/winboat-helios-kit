@@ -28,7 +28,7 @@ AMD Radeon RX 6700 XT.
 - Disk space:
   - **Linux:** about 10 GB for the builds and the host image.
   - **Windows VM:** about 35 GB free on C: for the build tools and build trees.
-- Time: the first install takes about 2–3 hours, most of it the Windows build. You don't need to watch it.
+- Time: the first install takes 1–2 hours, most of it the Windows build. You don't need to watch it.
 
 ## Install
 
@@ -48,18 +48,22 @@ AMD Radeon RX 6700 XT.
    Then it builds the host image (QEMU and virglrenderer with this kit's fixes; 20–40 minutes) and the
    Looking Glass viewer (a few minutes), and restarts WinBoat's container. Windows shuts down cleanly first.
 
-2. When the terminal says **"Now the Windows part"**, open the Windows desktop from WinBoat. In Windows,
-   press **Win+R**, paste the path the terminal printed and press Enter:
+2. When the terminal says **"Now the Windows part"**, it waits for Windows to start and opens a
+   **WinBoat Helios setup** window from Windows (over Remote Desktop, the way WinBoat opens Windows apps;
+   this needs FreeRDP 3, which WinBoat uses too).
+
+   If that window doesn't appear, the terminal says so. Then open the Windows desktop from WinBoat, press
+   **Win+R**, paste the path the terminal printed and press Enter:
 
    ```
    \\host.lan\Data\winboat-helios-guest\Setup.cmd
    ```
 
-   Click **Yes** on the admin prompt (and **Run** if Windows asks about a file from the network).
+   Click **Yes** if Windows asks for permission (and **Run** if it asks about a file from the network).
 
-   A window then installs the build tools (Visual Studio Build Tools, Windows SDK and WDK, LLVM, Rust,
+   The window installs the build tools (Visual Studio Build Tools, Windows SDK and WDK, LLVM, Rust,
    Python, Git, the Vulkan SDK) and builds the Helios GPU driver, Mesa and the Looking Glass display driver.
-   This takes 1–2 hours. Leave the window open.
+   This takes about an hour, depending on your CPU and connection. Leave the window open.
 
    When the build is done, Windows restarts **twice by itself** and installs the GPU driver and the
    Looking Glass display (about 10 minutes). You don't need to do anything else in Windows.
@@ -87,8 +91,10 @@ with the builder's own test certificate, and Windows' test-signing mode gets tur
   to see the other shortcuts. To use a different key, add `escapeKey=<key>` under `[input]` in
   `~/.config/looking-glass/client.ini` (`looking-glass-client -m help` lists the key names).
 - **Looking Glass and WinBoat's app windows don't mix.** WinBoat apps and the WinBoat desktop use Remote Desktop,
-  which takes over the Windows session, so Looking Glass shows a frozen or black picture. When you're done with
-  WinBoat apps, double-click **Return to Looking Glass** on the Windows desktop (or restart Windows).
+  which takes over the Windows session, so Looking Glass shows a frozen or black picture. (Windows signs in
+  automatically for Looking Glass; the kit adds a task that hands that session over when a Remote Desktop
+  connection comes in, so WinBoat apps still open; right after Windows starts, an app may need a second try.) When you're done with WinBoat apps, double-click
+  **Return to Looking Glass** on the Windows desktop (or restart Windows).
 - **Games: turn on VSync or cap the frame rate (60 fps works well).** An uncapped game keeps the GPU fully busy.
   Windows' own desktop then stutters, and so does Looking Glass.
 - **Older DirectX 11 games** (Unreal Engine 3 era, for example) present frames in an old way that's slow on this

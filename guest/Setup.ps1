@@ -163,6 +163,18 @@ function Invoke-Native([scriptblock]$Command) {
     try { return (& $Command 2>&1 | ForEach-Object { "$_" }) -join "`r`n" } finally { $ErrorActionPreference = $old }
 }
 
+function Register-ReleaseConsoleTask {
+    # With autologon the console is always signed in, and a Remote Desktop sign-in (how WinBoat
+    # opens Windows apps) then stops at "someone else is signed in" and is dropped after 30
+    # seconds. So when an RDP connection arrives, disconnect the console session first; the RDP
+    # sign-in takes it over. "Return to Looking Glass" moves it back.
+    $name = 'WinBoatHeliosReleaseConsole'
+    $log = 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational'
+    $out = Invoke-Native { & schtasks.exe /Create /F /TN $name /RU SYSTEM /RL HIGHEST /SC ONEVENT /EC $log `
+        /MO '*[System[(EventID=261)]]' /TR '%SystemRoot%\System32\tsdiscon.exe console' }
+    Log ("Console release task for Remote Desktop: " + $out.Trim())
+}
+
 function Install-LookingGlass {
     Log 'Installing the IVSHMEM driver (shared memory for Looking Glass)'
     $out = Invoke-Native { & pnputil.exe /add-driver (Join-Path $Prebuilt 'LookingGlass\ivshmem\ivshmem.inf') /install }
@@ -218,6 +230,8 @@ function Install-LookingGlass {
     }
     & powercfg.exe /change monitor-timeout-ac 0
     & powercfg.exe /change standby-timeout-ac 0
+
+    Register-ReleaseConsoleTask
 
     $ret = Join-Path $Root 'Return to Looking Glass.cmd'
     Copy-Item -Force (Join-Path $Kit 'Return to Looking Glass.cmd') $ret
@@ -309,6 +323,11 @@ if (-not $src.Equals($Kit, [StringComparison]::OrdinalIgnoreCase)) {
     Copy-Item -Path (Join-Path $src '*') -Destination $Kit -Recurse -Force
 }
 if ($BuildOnly) { Build-FromSource; exit 0 }
+# Tell the Linux side that setup started (install.sh opens this window over Remote Desktop).
+$started = Get-Setting 'StartedFile'
+if ($started) {
+    try { Set-Content -LiteralPath $started -Value (Get-Date -Format o) } catch { Log "Could not write ${started}: $($_.Exception.Message)" }
+}
 $secureBoot = $false
 try { $secureBoot = [bool](Confirm-SecureBootUEFI -ErrorAction Stop) } catch { $secureBoot = $false }
 if ($secureBoot) {

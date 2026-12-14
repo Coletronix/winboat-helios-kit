@@ -52,6 +52,7 @@ confirm() {
   [[ -z "$r" || "$r" =~ ^[Yy] ]]
 }
 compose() { docker compose --project-directory "$WB" -f "$COMPOSE" "$@"; }
+winboat_creds() { "${PATCH[@]}" show --compose "$COMPOSE" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["username"] or "");print(d["password"])'; }
 cname() { "${PATCH[@]}" show --compose "$COMPOSE" | python3 -c 'import json,sys;print(json.load(sys.stdin)["container_name"])'; }
 
 # ---------------------------------------------------------------- checks
@@ -253,13 +254,13 @@ stage_guest() {
     cp -r "$GUEST_BUILT" "$GUEST_STAGE/prebuilt"; prebuilt=saved
   fi
   mkdir -p "$GUEST_BUILT"
-  local creds; creds=$("${PATCH[@]}" show --compose "$COMPOSE" | python3 -c 'import json,sys;d=json.load(sys.stdin);print(d["username"] or "");print(d["password"])')
+  local creds; creds=$(winboat_creds)
   {
     printf '[display]\r\nResolution=%s\r\n' "$RESOLUTION"
     # Where Windows saves its build for reuse (WinBoat shares the home folder as \\host.lan\Data).
     printf '[build]\r\nId=%s\r\nSaveTo=\\\\host.lan\\Data\\%s\r\n' "$GUEST_BUILD_ID" "$(sed 's|/|\\|g' <<<"${GUEST_BUILT#"$HOME"/}")"
-    # Windows writes this file when its part is done.
-    printf '[setup]\r\nDoneFile=\\\\host.lan\\Data\\%s\\done.txt\r\n' "$(sed 's|/|\\|g' <<<"${GUEST_STAGE#"$HOME"/}")"
+    # Windows writes these files when Setup.cmd starts and when its part is done.
+    printf '[setup]\r\nStartedFile=%s\\started.txt\r\nDoneFile=%s\\done.txt\r\n' "$(guest_unc)" "$(guest_unc)"
     # WinBoat's Windows account, for automatic sign-in (Looking Glass needs a signed-in session).
     # Setup.cmd deletes the password line from its copy after using it.
     printf '[account]\r\nUsername=%s\r\nPassword=%s\r\n' "$(sed -n 1p <<<"$creds")" "$(sed -n 2p <<<"$creds")"
@@ -279,6 +280,63 @@ recreate() {
   if docker logs "$c" 2>&1 | grep -iE 'render device .* unavailable|exit 8[78]' >/dev/null; then
     docker logs --tail 20 "$c"; die "the container could not use $RENDER"
   fi
+}
+
+guest_unc() { printf '\\\\host.lan\\Data\\%s' "$(sed 's|/|\\|g' <<<"${GUEST_STAGE#"$HOME"/}")"; }
+
+find_freerdp() {
+  # FreeRDP 3 (for /args-from), the way WinBoat finds it: native, else the Flatpak.
+  if command -v xfreerdp3 >/dev/null; then RDP=(xfreerdp3)
+  elif command -v xfreerdp >/dev/null && xfreerdp --version 2>/dev/null | grep -q 'version 3'; then RDP=(xfreerdp)
+  elif command -v flatpak >/dev/null && flatpak info com.freerdp.FreeRDP >/dev/null 2>&1; then RDP=(flatpak run --command=xfreerdp com.freerdp.FreeRDP)
+  else return 1; fi
+}
+
+launch_guest_setup() {
+  # Opens Setup.cmd in Windows over Remote Desktop, the way WinBoat opens Windows apps.
+  # WinBoat's Windows has UAC off (dockur's answer file), so it runs elevated without a prompt.
+  local RDP c port api creds; find_freerdp || return 1
+  [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || return 1
+  c=$(cname)
+  port=$(docker port "$c" 3389/tcp 2>/dev/null | awk -F: 'NR==1{print $NF}')
+  api=$(docker port "$c" 7148/tcp 2>/dev/null | awk -F: 'NR==1{print $NF}')
+  [ -n "$port" ] && [ -n "$api" ] || return 1
+  info "Waiting for Windows to start..."
+  python3 -I - "$api" <<'PY' || return 1
+import sys, time, urllib.request
+for _ in range(120):
+    try:
+        if urllib.request.urlopen(f"http://127.0.0.1:{sys.argv[1]}/health", timeout=3).status == 200:
+            sys.exit(0)
+    except Exception:
+        pass
+    time.sleep(3)
+sys.exit(1)
+PY
+  sleep 15 # let Windows finish signing in (it signs in by itself once the kit was installed before)
+  creds=$(winboat_creds)
+  # Arguments go through stdin so the password isn't visible in the process list.
+  rdp_args() { printf '%s\n' "/v:127.0.0.1:$port" "/u:$(sed -n 1p <<<"$creds")" "/p:$(sed -n 2p <<<"$creds")" /cert:ignore "$@"; }
+  local attempt pid
+  for attempt in 1 2 3; do
+    info "Opening the Windows setup window (attempt $attempt)..."
+    # If Windows is signed in on its own screen, a Remote Desktop sign-in fails unless that
+    # session is released first. The kit's release task does that when a connection comes
+    # in, but it can be too slow for the same connection: so connect once just to trigger it.
+    rdp_args /auth-only | timeout 30 "${RDP[@]}" /args-from:stdin >> "$APPDIR/setup-rdp.log" 2>&1 || true
+    sleep $((attempt * 5))
+    rdp_args "/app:program:C:\\Windows\\System32\\cmd.exe,name:WinBoat Helios setup,cmd:\"/c $(guest_unc)\\Setup.cmd\"" |
+      "${RDP[@]}" /args-from:stdin >> "$APPDIR/setup-rdp.log" 2>&1 &
+    pid=$!
+    for _ in $(seq 45); do
+      [ -f "$GUEST_STAGE/started.txt" ] && return 0
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 2
+    done
+    kill "$pid" 2>/dev/null || true
+    sleep 5
+  done
+  return 1
 }
 
 winboat_running() { pgrep -x winboat >/dev/null 2>&1; }
@@ -333,17 +391,23 @@ cmd_install() {
 
   echo
   if [ -n "$GUEST_PREBUILT" ]; then
-    bold "Now the Windows part (about 10 minutes, Windows restarts twice by itself):"
+    bold "Now the Windows part (about 10 minutes, Windows restarts twice by itself)."
   else
-    bold "Now the Windows part. Windows builds its drivers from source first: about 30 GB of"
-    bold "build tools and 1-2 hours the first time. Then it restarts twice by itself:"
+    bold "Now the Windows part. Windows builds its drivers from source first (about 30 GB of build"
+    bold "tools, roughly an hour the first time), then restarts twice by itself."
   fi
-  info "1. Open WinBoat and start the Windows desktop (or any Windows app window)."
-  info "2. In Windows, press Win+R, paste this and press Enter:"
-  echo
-  printf '       \\\\host.lan\\Data\\%s\\Setup.cmd\n' "${GUEST_STAGE#"$HOME"/}"
-  echo
-  info "3. Click 'Yes' on the admin prompt and follow the window."
+  if launch_guest_setup; then
+    info "Setup is running in the 'WinBoat Helios setup' window. You don't need to do anything;"
+    info "the window closes when Windows restarts."
+  else
+    warn "couldn't open the setup window automatically (details: $APPDIR/setup-rdp.log)"
+    info "1. Open WinBoat and start the Windows desktop (or any Windows app window)."
+    info "2. In Windows, press Win+R, paste this and press Enter:"
+    echo
+    printf '       %s\\Setup.cmd\n' "$(guest_unc)"
+    echo
+    info "3. Click 'Yes' if Windows asks for permission, and follow the window."
+  fi
   echo
   bold "Waiting for Windows to finish (Ctrl+C to stop waiting; then run './install.sh finish' later)..."
   # A file Windows writes at the end. (Watching the shared memory isn't enough: a Looking
