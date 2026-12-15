@@ -47,11 +47,13 @@ RUN git init -q /src/virglrenderer \
     && git -C /src/virglrenderer checkout -q --detach FETCH_HEAD
 COPY patches/virglrenderer-hide-device-local-host-visible.patch \
      patches/virglrenderer-uma-split-host-visible.patch \
-     patches/virglrenderer-fragment-shading-rate-stype.patch /src/
+     patches/virglrenderer-fragment-shading-rate-stype.patch \
+     patches/virglrenderer-dgc-object-types.patch /src/
 RUN cd /src/virglrenderer \
     && patch -p1 < /src/virglrenderer-hide-device-local-host-visible.patch \
     && patch -p1 < /src/virglrenderer-uma-split-host-visible.patch \
     && patch -p1 < /src/virglrenderer-fragment-shading-rate-stype.patch \
+    && patch -p1 < /src/virglrenderer-dgc-object-types.patch \
     && PKG_CONFIG_PATH=/opt/helios/lib/pkgconfig:/opt/helios/share/pkgconfig:/opt/helios/lib/x86_64-linux-gnu/pkgconfig \
        meson setup /src/virglrenderer/build /src/virglrenderer --prefix=/opt/helios --libdir=lib \
          --buildtype=debugoptimized --wrap-mode=nodownload -Dplatforms=egl -Dvenus=true \

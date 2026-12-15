@@ -1,0 +1,14 @@
+diff --git a/src/venus/vkr_common.h b/src/venus/vkr_common.h
+index 75aaea9..681db3e 100644
+--- a/src/venus/vkr_common.h
++++ b/src/venus/vkr_common.h
+@@ -319,6 +319,9 @@ vkr_is_recognized_object_type(VkObjectType type)
+    case VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE:
+    /* VK_KHR_acceleration_structure */
+    case VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR:
++   /* VK_EXT_device_generated_commands */
++   case VK_OBJECT_TYPE_INDIRECT_COMMANDS_LAYOUT_EXT:
++   case VK_OBJECT_TYPE_INDIRECT_EXECUTION_SET_EXT:
+       return true;
+    default:
+       vkr_log("unrecognized object type %u", type);
