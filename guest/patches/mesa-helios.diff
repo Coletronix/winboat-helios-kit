@@ -1,0 +1,80 @@
+diff --git a/src/virtio/vulkan/vn_renderer_helios.c b/src/virtio/vulkan/vn_renderer_helios.c
+index 18533cc8742..26ccd7c5df0 100644
+--- a/src/virtio/vulkan/vn_renderer_helios.c
++++ b/src/virtio/vulkan/vn_renderer_helios.c
+@@ -379,6 +379,11 @@ struct helios_bo {
+    uint32_t map_cache;
+    VkMemoryPropertyFlags memory_flags;
+    bool resource_released;
++   /* The KMD re-owned this blob for a WDDM allocation (owner = None), so this
++    * device must never release it -- but a MAP_BLOB view this device made is
++    * still keyed to (device, res_id) in the KMD mapping table, and only
++    * RELEASE_BLOB or device teardown removes it.  See helios_bo_release_resource. */
++   bool adopted;
+ };
+ 
+ struct vn_renderer_helios_external_memory {
+@@ -912,6 +917,7 @@ helios_venus_memory_transfer_resource_ownership(VkDeviceMemory memory)
+ 
+    struct helios_bo *bo = (struct helios_bo *)mem->base_bo;
+    bo->resource_released = true;
++   bo->adopted = true;
+    helios_diag("memory_transfer_resource_ownership mem=%p res=%u ctx=%u",
+                (void *)mem, mem->base_bo->res_id, bo->ctx_id);
+    return mem->base_bo->res_id;
+@@ -3609,6 +3615,7 @@ vn_renderer_helios_external_memory_create(
+       /* The KMD atomically re-owns this resource id for the allocation.  The
+        * BO must never send RELEASE_BLOB after this point. */
+       bo->resource_released = true;
++      bo->adopted = true;
+       external->resource = create.hResource;
+       external->allocation = allocation_info.hAllocation;
+    } else {
+@@ -3616,6 +3623,7 @@ vn_renderer_helios_external_memory_create(
+          /* A successful call with incomplete output has still passed through
+           * the KMD adoption path, so treat the BO lifetime as transferred. */
+          bo->resource_released = true;
++         bo->adopted = true;
+          external->resource = create.hResource;
+          external->allocation = allocation_info.hAllocation;
+          helios_external_memory_destroy_locked(helios, external);
+@@ -4452,8 +4460,8 @@ helios_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *bo)
+ {
+    struct helios_bo *hbo = (struct helios_bo *)bo;
+ 
+-   if (!hbo->resource_released)
+-      vn_renderer_bo_release_resource(renderer, bo);
++   /* Unconditional: release_resource also drops an adopted BO's user view. */
++   vn_renderer_bo_release_resource(renderer, bo);
+ 
+    free(hbo);
+    return true;
+@@ -4465,8 +4473,27 @@ helios_bo_release_resource(struct vn_renderer *renderer, struct vn_renderer_bo *
+    struct helios *helios = (struct helios *)renderer;
+    struct helios_bo *hbo = (struct helios_bo *)bo;
+ 
+-   if (hbo->resource_released)
++   if (hbo->resource_released) {
++      /* Adopted blob with a live MAP_BLOB view: RELEASE_BLOB unmaps this
++       * device's view (MappingTable::take_for_resource) and then finds no blob
++       * owned by this device (adoption set the owner to None), so the WDDM
++       * allocation keeps the resource.  Without this every adopted mapping --
++       * one per exportable vkd3d heap, i.e. every D3D12 committed UPLOAD
++       * buffer -- stays in the adapter-global 8192-entry mapping table until
++       * the process exits, and the 8192nd vkMapMemory fails with
++       * VK_ERROR_MEMORY_MAP_FAILED (Unity 6 died after a few minutes).  It also
++       * left the process's VA aliasing a window range DestroyAllocation had
++       * already returned for reuse.  Import BOs (create_from_resource_id) are
++       * not adopted and are left alone: the owner check would not protect a
++       * device that imports a blob it still owns. */
++      if (hbo->adopted && bo->mmap_ptr) {
++         mtx_lock(&helios->dev_mutex);
++         helios_ioctl_release_blob(helios, hbo->ctx_id, bo->res_id);
++         mtx_unlock(&helios->dev_mutex);
++         bo->mmap_ptr = NULL;
++      }
+       return;
++   }
+ 
+    mtx_lock(&helios->dev_mutex);
+    helios_ioctl_release_blob(helios, hbo->ctx_id, bo->res_id);

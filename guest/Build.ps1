@@ -84,10 +84,15 @@ Get-Checkout $pins.HELIOS_REPO $pins.HELIOS_REF $Helios
 # Reset DXVK first: a plain checkout keeps the previous run's patch.
 $dxvk = Join-Path $Helios 'dxvk-helios'
 if (Test-Path -LiteralPath (Join-Path $dxvk '.git')) { Invoke-Checked git @('-C', $dxvk, 'checkout', '-q', '--force', 'HEAD') }
+# Same for Mesa, which Get-PinnedSources checks out without --force.
+if (Test-Path -LiteralPath (Join-Path $Mesa '.git')) { Invoke-Checked git @('-C', $Mesa, 'checkout', '-q', '--force', 'HEAD') }
 Invoke-Script (Join-Path $Helios 'ci\windows\local\Get-PinnedSources.ps1') @('-HeliosRoot', $Helios, '-SourceRoot', $Src)
-# The kit's driver changes: D3D11 present pacing in the UMD forwarder and DXVK.
+# The kit's driver changes: D3D11 present pacing in the UMD forwarder and DXVK,
+# and Mesa unmapping adopted (exportable) memory on free - without it every
+# D3D12 upload buffer leaked a KMD mapping-table slot until the 8192 cap.
 Add-Patch $Helios (Join-Path $PSScriptRoot 'patches\helios-umd.diff')
 Add-Patch $dxvk (Join-Path $PSScriptRoot 'patches\dxvk-helios.diff')
+Add-Patch $Mesa (Join-Path $PSScriptRoot 'patches\mesa-helios.diff')
 
 # ------------------------------------------------------------------ Helios driver
 Step 'Helios driver: kernel driver, D3D11/D3D12 user-mode drivers, DXVK and vkd3d-proton (x64 + x86)'
