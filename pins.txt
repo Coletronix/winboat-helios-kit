@@ -8,7 +8,7 @@ LOOKINGGLASS_REF=955d493facff254ae9d246ceeb3690357eaaaa83
 # Helios GPU driver, plus its scripts that pin DXVK, vkd3d-proton, Mesa,
 # venus-protocol and winboat-devenv (ci/windows/local/Get-PinnedSources.ps1).
 HELIOS_REPO=https://github.com/Coletronix/helios.git
-HELIOS_REF=3c5755996b1ddc3f3ee85a5702bf51c41e98c622
+HELIOS_REF=7e0f976a557ee3246fff5db6431a37063a739108
 # IVSHMEM driver (Red Hat-signed), the package Looking Glass's own CI uses.
 IVSHMEM_URL=https://dl.quantum2.xyz/ivshmem.tar.gz
 IVSHMEM_SYS_SHA256=416c73f68f1bdaf10bdd86f2c29c62370edbdd9d3aeb109cb618eccfd050a45d
