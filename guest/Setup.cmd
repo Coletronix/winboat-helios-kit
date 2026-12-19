@@ -2,7 +2,9 @@
 rem WinBoat Helios kit: Windows side. Double-click (or Win+R) to run.
 net session >nul 2>&1
 if errorlevel 1 (
-  powershell -NoProfile -Command "Start-Process -Verb RunAs -FilePath '%~f0'"
+  rem Path via the environment, not inline: a quote in the path would break the command.
+  set "HELIOS_SELF=%~f0"
+  powershell -NoProfile -Command "Start-Process -Verb RunAs -FilePath $env:HELIOS_SELF"
   exit /b
 )
 title WinBoat Helios setup
