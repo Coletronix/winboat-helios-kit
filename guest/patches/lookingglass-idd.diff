@@ -96,6 +96,107 @@ index a4b96abc..3affc1c2 100644
      void Init(const wchar_t * name);
      void Log_va(CDebug::Level level, const char *function, int line, const wchar_t *fmt, va_list args);
      void Log(CDebug::Level level, const char *function, int line, const wchar_t *fmt, ...);
+diff --git a/idd/LGIdd/CIndirectDeviceContext.cpp b/idd/LGIdd/CIndirectDeviceContext.cpp
+index 4a34c0b7..fb86cd4c 100644
+--- a/idd/LGIdd/CIndirectDeviceContext.cpp
++++ b/idd/LGIdd/CIndirectDeviceContext.cpp
+@@ -77,6 +77,9 @@ static const ULONGLONG FIRSTFRAME_TIMEOUT_MS = 10000;
+ static const ULONGLONG REPLUG_SETTLE_MS     = 1000;
+ static const ULONGLONG DEVICEINIT_TIMEOUT_MS = 45000;
+ static const ULONGLONG MIDSTREAM_STALL_MS   = 45000;
++/* how long a swapchain loss seen by the processor waits for the OS's own
++ * Unassign/AssignSwapChain before it escalates to a monitor replug */
++static const ULONGLONG SWAPCHAIN_LOSS_GRACE_MS = 2000;
+ static const LONG      OFFER_BACKOFF_MAX_SHIFT = 3;
+ 
+ void CIndirectDeviceContext::EnterState(MonitorState s)
+@@ -650,7 +653,8 @@ void CIndirectDeviceContext::OnAssignSwapChain()
+ {
+   InterlockedExchange(&m_recoverModeUpdateSwapChain, 0);
+   /* a fresh assignment supersedes any queued replug */
+-  InterlockedExchange(&m_replugMonitorQueued, 0);
++  if (InterlockedExchange(&m_replugMonitorQueued, 0))
++    DEBUG_INFO("AssignSwapChain: dropping the queued monitor replug");
+ 
+   EnterCriticalSection(&m_stateLock);
+   InterlockedExchange(&m_firstFrameSeen, 0);
+@@ -668,7 +672,8 @@ void CIndirectDeviceContext::OnAssignSwapChain()
+ 
+ void CIndirectDeviceContext::OnUnassignedSwapChain()
+ {
+-  InterlockedExchange(&m_replugMonitorQueued, 0);
++  if (InterlockedExchange(&m_replugMonitorQueued, 0))
++    DEBUG_INFO("UnassignSwapChain: dropping the queued monitor replug");
+   InterlockedExchange(&m_recoverModeUpdateSwapChain, 0);
+   InterlockedExchange(&m_unassignSeen, 1);
+ 
+@@ -721,10 +726,15 @@ void CIndirectDeviceContext::NotifyFrameReleased()
+ 
+ void CIndirectDeviceContext::NotifySwapChainSelfExit()
+ {
++  /* also the tail of every acquire failure (the loop breaks out), so it
++   * gets the same grace as OnSwapChainDeviceLost */
++  InterlockedExchange64(&m_replugNotBefore,
++    (LONG64)(GetTickCount64() + SWAPCHAIN_LOSS_GRACE_MS));
+   if (InterlockedExchange(&m_replugMonitorQueued, 1))
+     return;
+ 
+-  DEBUG_WARN("Swapchain processor exited without a terminate request, queueing monitor replug");
++  DEBUG_WARN("Swapchain processor exited without a terminate request, "
++             "queueing monitor replug unless Windows re-assigns the swapchain first");
+ }
+ 
+ void CIndirectDeviceContext::AssignCallbackEnter()
+@@ -775,10 +785,23 @@ void CIndirectDeviceContext::OnSwapChainDeviceLost()
+   // IddCx/DXGI can report DXGI_ERROR_ACCESS_LOST when the swapchain's keyed
+   // mutex is abandoned. Queue a monitor replug from the LGMP timer instead of
+   // tearing down IddCx objects from the swapchain worker thread.
++  //
++  // But the same ACCESS_LOST is what the OLD swapchain returns on every
++  // ordinary mode change (resolution set in Windows' display settings):
++  // Windows commits the new mode, then unassigns the old swapchain and
++  // assigns a new one. Replugging there re-created the monitor at its
++  // preferred mode and so undid the user's change (and blanked the display
++  // for a second). Hold the replug back for SWAPCHAIN_LOSS_GRACE_MS; the
++  // Unassign/Assign callbacks drop it, and only a swapchain the OS really
++  // abandoned is replugged.
++  InterlockedExchange64(&m_replugNotBefore,
++    (LONG64)(GetTickCount64() + SWAPCHAIN_LOSS_GRACE_MS));
+   if (InterlockedExchange(&m_replugMonitorQueued, 1))
+     return;
+ 
+-  DEBUG_WARN("Swap chain device/access was lost, queueing monitor replug");
++  DEBUG_WARN("Swap chain device/access was lost, queueing monitor replug "
++             "unless Windows re-assigns the swapchain within %llums",
++             SWAPCHAIN_LOSS_GRACE_MS);
+ }
+ 
+ static inline void FillSignalInfo(DISPLAYCONFIG_VIDEO_SIGNAL_INFO & mode, DWORD width, DWORD height, DWORD vsync, bool monitorMode)
+@@ -1231,7 +1254,9 @@ void CIndirectDeviceContext::ProcessLGMP(bool allowReplug)
+   if (!m_lgmp)
+     return;
+ 
+-  if (InterlockedExchange(&m_replugMonitorQueued, 0))
++  const bool replugDue = (LONG64)GetTickCount64() >=
++    InterlockedCompareExchange64(&m_replugNotBefore, 0, 0);
++  if (replugDue && InterlockedExchange(&m_replugMonitorQueued, 0))
+   {
+     if (!allowReplug)
+     {
+diff --git a/idd/LGIdd/CIndirectDeviceContext.h b/idd/LGIdd/CIndirectDeviceContext.h
+index 91512669..576d047c 100644
+--- a/idd/LGIdd/CIndirectDeviceContext.h
++++ b/idd/LGIdd/CIndirectDeviceContext.h
+@@ -175,6 +175,9 @@ private:
+   bool m_doSetMode = false;
+   volatile LONG m_replugMonitorQueued = 0;
+   volatile LONG m_recoverModeUpdateSwapChain = 0;
++  /* GetTickCount64() before which a queued replug is held back (see
++   * OnSwapChainDeviceLost) */
++  volatile LONG64 m_replugNotBefore = 0;
+   /* see ProcessorSerial() */
+   HANDLE m_processorSerial = nullptr;
+ 
 diff --git a/idd/LGIdd/CSwapChainProcessor.cpp b/idd/LGIdd/CSwapChainProcessor.cpp
 index 38c04bb0..2240c622 100644
 --- a/idd/LGIdd/CSwapChainProcessor.cpp
