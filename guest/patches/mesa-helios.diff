@@ -294,7 +294,7 @@ index 3abfc4ea0da..bb563e7de51 100644
     }
  
 diff --git a/src/virtio/vulkan/vn_renderer_helios.c b/src/virtio/vulkan/vn_renderer_helios.c
-index 18533cc8742..26ccd7c5df0 100644
+index 18533cc8742..e236f92c2a3 100644
 --- a/src/virtio/vulkan/vn_renderer_helios.c
 +++ b/src/virtio/vulkan/vn_renderer_helios.c
 @@ -379,6 +379,11 @@ struct helios_bo {
@@ -309,7 +309,26 @@ index 18533cc8742..26ccd7c5df0 100644
  };
  
  struct vn_renderer_helios_external_memory {
-@@ -912,6 +917,7 @@ helios_venus_memory_transfer_resource_ownership(VkDeviceMemory memory)
+@@ -669,6 +674,18 @@ helios_diag_fopen(const char *name)
+    }
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "C:\\ProgramData\\Helios\\%s", name);
++   /* Every process with a Vulkan device appends here and nothing ever trims
++    * the files (helios_icd_diag.log reached 16 MB in a week of normal desktop
++    * use), so roll a file over to <name>.old once it passes 8 MiB. A failed
++    * move (another process is appending right now) just retries next time.
++    */
++   WIN32_FILE_ATTRIBUTE_DATA fad;
++   if (GetFileAttributesExA(path, GetFileExInfoStandard, &fad) &&
++       (fad.nFileSizeHigh || fad.nFileSizeLow > 8u * 1024 * 1024)) {
++      char old[MAX_PATH];
++      snprintf(old, sizeof(old), "%s.old", path);
++      MoveFileExA(path, old, MOVEFILE_REPLACE_EXISTING);
++   }
+    return fopen(path, "a");
+ }
+ 
+@@ -912,6 +929,7 @@ helios_venus_memory_transfer_resource_ownership(VkDeviceMemory memory)
  
     struct helios_bo *bo = (struct helios_bo *)mem->base_bo;
     bo->resource_released = true;
@@ -317,7 +336,7 @@ index 18533cc8742..26ccd7c5df0 100644
     helios_diag("memory_transfer_resource_ownership mem=%p res=%u ctx=%u",
                 (void *)mem, mem->base_bo->res_id, bo->ctx_id);
     return mem->base_bo->res_id;
-@@ -3609,6 +3615,7 @@ vn_renderer_helios_external_memory_create(
+@@ -3609,6 +3627,7 @@ vn_renderer_helios_external_memory_create(
        /* The KMD atomically re-owns this resource id for the allocation.  The
         * BO must never send RELEASE_BLOB after this point. */
        bo->resource_released = true;
@@ -325,7 +344,7 @@ index 18533cc8742..26ccd7c5df0 100644
        external->resource = create.hResource;
        external->allocation = allocation_info.hAllocation;
     } else {
-@@ -3616,6 +3623,7 @@ vn_renderer_helios_external_memory_create(
+@@ -3616,6 +3635,7 @@ vn_renderer_helios_external_memory_create(
           /* A successful call with incomplete output has still passed through
            * the KMD adoption path, so treat the BO lifetime as transferred. */
           bo->resource_released = true;
@@ -333,7 +352,23 @@ index 18533cc8742..26ccd7c5df0 100644
           external->resource = create.hResource;
           external->allocation = allocation_info.hAllocation;
           helios_external_memory_destroy_locked(helios, external);
-@@ -4452,8 +4460,8 @@ helios_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *bo)
+@@ -4383,7 +4403,14 @@ helios_bo_create_from_resource_id(struct vn_renderer *renderer,
+    bo->memory_flags = flags;
+    bo->resource_released = true;
+ 
+-   {
++   /* DWM imports a surface for every window it composes: log the first few
++    * and then a sample, not each one (each line is a synchronous open/append/
++    * close on DWM's thread).
++    */
++   static atomic_uint import_log_count;
++   const uint32_t import_n =
++      atomic_fetch_add_explicit(&import_log_count, 1, memory_order_relaxed) + 1;
++   if (import_n <= 64 || import_n % 1024 == 0) {
+       FILE *f = helios_diag_fopen("helios_icd_diag.log");
+       if (f) {
+          fprintf(f, "%lld pid=%lu import_resource ctx=%u res=%u size=%llu flags=0x%x\n",
+@@ -4452,8 +4479,8 @@ helios_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *bo)
  {
     struct helios_bo *hbo = (struct helios_bo *)bo;
  
@@ -344,7 +379,7 @@ index 18533cc8742..26ccd7c5df0 100644
  
     free(hbo);
     return true;
-@@ -4465,8 +4473,27 @@ helios_bo_release_resource(struct vn_renderer *renderer, struct vn_renderer_bo *
+@@ -4465,8 +4492,27 @@ helios_bo_release_resource(struct vn_renderer *renderer, struct vn_renderer_bo *
     struct helios *helios = (struct helios *)renderer;
     struct helios_bo *hbo = (struct helios_bo *)bo;
  
@@ -374,7 +409,7 @@ index 18533cc8742..26ccd7c5df0 100644
     mtx_lock(&helios->dev_mutex);
     helios_ioctl_release_blob(helios, hbo->ctx_id, bo->res_id);
 diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
-index ca9b5f14aab..42acdf516e6 100644
+index ca9b5f14aab..a029cc14fa9 100644
 --- a/src/virtio/vulkan/vn_ring.c
 +++ b/src/virtio/vulkan/vn_ring.c
 @@ -319,7 +319,8 @@ vn_ring_wait_seqno(struct vn_ring *ring, uint32_t seqno)
@@ -410,14 +445,13 @@ index ca9b5f14aab..42acdf516e6 100644
  
     {
        VN_TRACE_FUNC();
-@@ -413,9 +417,19 @@ vn_ring_wait_space(struct vn_ring *ring, uint32_t size)
+@@ -413,9 +417,28 @@ vn_ring_wait_space(struct vn_ring *ring, uint32_t size)
           vn_relax_init(ring->instance, VN_RELAX_REASON_RING_SPACE);
        do {
           vn_relax(&relax_state);
 -         if (vn_ring_has_space(ring, size, &head)) {
 +         if (vn_ring_has_space(ring, size, out_head)) {
-             vn_relax_fini(&relax_state);
--            return head;
++            vn_relax_fini(&relax_state);
 +            return true;
 +         }
 +         /* A TLS ring can go FATAL on its own while the primary ring (what
@@ -426,13 +460,23 @@ index ca9b5f14aab..42acdf516e6 100644
 +         if (unlikely((vn_ring_load_status(ring) &
 +                       VK_RING_STATUS_FATAL_BIT_MESA) ||
 +                      vn_instance_renderer_lost(ring->instance))) {
-+            vn_relax_fini(&relax_state);
-+            helios_ring_diag(ring, "fatal while waiting for ring space");
+             vn_relax_fini(&relax_state);
+-            return head;
++#if DETECT_OS_WINDOWS
++            {
++               static atomic_uint space_fatal_count;
++               const uint32_t n =
++                  atomic_fetch_add_explicit(&space_fatal_count, 1,
++                                            memory_order_relaxed) + 1;
++               if (helios_diag_should_log(n))
++                  helios_ring_diag(ring, "fatal while waiting for ring space");
++            }
++#endif
 +            return false;
           }
        } while (true);
     }
-@@ -629,13 +643,16 @@ vn_ring_submit_internal(struct vn_ring *ring,
+@@ -629,13 +652,16 @@ vn_ring_submit_internal(struct vn_ring *ring,
  
     for (uint32_t i = 0; i < cs->buffer_count; i++) {
        const struct vn_cs_encoder_buffer *buf = &cs->buffers[i];
@@ -451,7 +495,7 @@ index ca9b5f14aab..42acdf516e6 100644
        vn_log(NULL, "vn_ring_submit fatal status; reporting device lost");
  #if DETECT_OS_WINDOWS
        {
-@@ -851,6 +868,13 @@ vn_ring_submit_locked(struct vn_ring *ring,
+@@ -851,6 +877,13 @@ vn_ring_submit_locked(struct vn_ring *ring,
     const bool notify =
        vn_ring_submit_internal(ring, submit.submit, submit.cs, &seqno);
     if (unlikely(seqno == UINT32_MAX)) {
