@@ -178,6 +178,8 @@ Write-Host "$setupExe ($([Math]::Round((Get-Item $setupExe).Length / 1MB)) MB)"
 # ------------------------------------------------------------------ Looking Glass
 Step 'Looking Glass display driver (IDD)'
 Get-Checkout $pins.LOOKINGGLASS_REPO $pins.LOOKINGGLASS_REF $Lg
+# The IDD logged four lines per frame (megabytes an hour); the patch keeps the periodic stats only.
+Add-Patch $Lg (Join-Path $PSScriptRoot 'patches\lookingglass-idd.diff')
 # The IDD includes the Vulkan headers from <source>\..\icd\mesa\include.
 $icdMesa = Join-Path $Src 'icd\mesa'
 if (-not (Test-Path -LiteralPath (Join-Path $icdMesa 'include\vulkan\vulkan.h'))) {

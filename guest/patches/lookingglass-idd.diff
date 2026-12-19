@@ -1,0 +1,176 @@
+diff --git a/idd/LGCommon/CDebug.cpp b/idd/LGCommon/CDebug.cpp
+index c5a067a7..3a421306 100644
+--- a/idd/LGCommon/CDebug.cpp
++++ b/idd/LGCommon/CDebug.cpp
+@@ -120,6 +120,11 @@ void CDebug::Init(const wchar_t * name)
+ {
+   m_logDir = getLogPath();
+ 
++  DWORD trace = 0, size = sizeof(trace);
++  if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\LookingGlass\\IDD", L"LogTrace",
++        RRF_RT_REG_DWORD, NULL, &trace, &size) == ERROR_SUCCESS)
++    m_trace = trace != 0;
++
+   // don't redirect the debug output if running under a debugger
+   if (IsDebuggerPresent())
+     return;
+@@ -183,6 +188,8 @@ void CDebug::LogStr(CDebug::Level level, const char *function, int line, bool wi
+ 
+ void CDebug::Log_va(CDebug::Level level, const char *function, int line, const char *fmt, va_list args)
+ {
++  if (!Enabled(level))
++    return;
+   char *result;
+   if (vasprintf(&result, fmt, args) < 0)
+   {
+@@ -204,6 +211,8 @@ void CDebug::Log(CDebug::Level level, const char *function, int line, const char
+ 
+ void CDebug::Log_va(CDebug::Level level, const char *function, int line, const wchar_t *fmt, va_list args)
+ {
++  if (!Enabled(level))
++    return;
+   wchar_t *result;
+   if (vaswprintf(&result, fmt, args) < 0)
+   {
+@@ -259,6 +268,8 @@ void CDebug::LogStrHR(CDebug::Level level, HRESULT hr, const char *function, int
+ 
+ void CDebug::LogHR(CDebug::Level level, HRESULT hr, const char *function, int line, const char *fmt, ...)
+ {
++  if (!Enabled(level))
++    return;
+   char *result;
+   va_list args;
+   va_start(args, fmt);
+@@ -276,6 +287,8 @@ void CDebug::LogHR(CDebug::Level level, HRESULT hr, const char *function, int li
+ 
+ void CDebug::LogHR(CDebug::Level level, HRESULT hr, const char *function, int line, const wchar_t *fmt, ...)
+ {
++  if (!Enabled(level))
++    return;
+   wchar_t *result;
+   va_list args;
+   va_start(args, fmt);
+@@ -301,13 +314,14 @@ void CDebug::Write(const wchar_t *line)
+ 
+   DWORD cbRequired = WideCharToMultiByte(CP_UTF8, 0, line, -1, NULL, 0, NULL, NULL);
+   LPSTR utf8 = (LPSTR) malloc(cbRequired);
++  AcquireSRWLockExclusive(&m_lock);
+   if (!utf8)
+-  {
+     m_stream << "Out of memory while logging" << std::endl;
+-    return;
++  else
++  {
++    WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, cbRequired, NULL, NULL);
++    m_stream << utf8 << std::flush;
+   }
+-
+-  WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, cbRequired, NULL, NULL);
+-  m_stream << utf8 << std::flush;
++  ReleaseSRWLockExclusive(&m_lock);
+   free(utf8);
+ }
+diff --git a/idd/LGCommon/CDebug.h b/idd/LGCommon/CDebug.h
+index a4b96abc..3affc1c2 100644
+--- a/idd/LGCommon/CDebug.h
++++ b/idd/LGCommon/CDebug.h
+@@ -28,6 +28,13 @@ class CDebug
+   private:
+     std::ofstream m_stream;
+     std::wstring m_logDir;
++    /* Write() is called from several threads (swapchain, pipe, device); one
++     * std::ofstream must not be written concurrently. */
++    SRWLOCK m_lock = SRWLOCK_INIT;
++    /* TRACE lines are per-frame; each one is a synchronous flushed write on
++     * the frame thread, so they are dropped unless LogTrace=1 is set under
++     * HKLM\SOFTWARE\LookingGlass\IDD. */
++    bool m_trace = false;
+     void Write(const wchar_t *line);
+ 
+   public:
+@@ -46,6 +53,7 @@ class CDebug
+     };
+ 
+     const wchar_t *logDir() { return m_logDir.c_str(); }
++    bool Enabled(CDebug::Level level) const { return level != LEVEL_TRACE || m_trace; }
+     void Init(const wchar_t * name);
+     void Log_va(CDebug::Level level, const char *function, int line, const wchar_t *fmt, va_list args);
+     void Log(CDebug::Level level, const char *function, int line, const wchar_t *fmt, ...);
+diff --git a/idd/LGIdd/CSwapChainProcessor.cpp b/idd/LGIdd/CSwapChainProcessor.cpp
+index 38c04bb0..2240c622 100644
+--- a/idd/LGIdd/CSwapChainProcessor.cpp
++++ b/idd/LGIdd/CSwapChainProcessor.cpp
+@@ -436,7 +436,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
+ 
+         hr = IddCxSwapChainReleaseAndAcquireSystemBuffer(m_hSwapChain, &buffer);
+         if (hr != E_PENDING)
+-          DEBUG_INFO("IddCx system acquire returned hr=0x%08x frame=%u dirty=%u buffer=%p pitch=%u",
++          g_debug.Log(FAILED(hr) ? CDebug::LEVEL_INFO : CDebug::LEVEL_TRACE, __FUNCTION__, __LINE__, "IddCx system acquire returned hr=0x%08x frame=%u dirty=%u buffer=%p pitch=%u",
+             hr, meta.PresentationFrameNumber, meta.DirtyRectCount,
+             sysBuffer.pBuffer, sysBuffer.Pitch);
+         if (SUCCEEDED(hr))
+@@ -453,7 +453,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
+ 
+         hr = IddCxSwapChainReleaseAndAcquireBuffer(m_hSwapChain, &buffer);
+         if (hr != E_PENDING)
+-          DEBUG_INFO("IddCx acquire returned hr=0x%08x frame=%u dirty=%u moves=%u surface=%p",
++          g_debug.Log(FAILED(hr) ? CDebug::LEVEL_INFO : CDebug::LEVEL_TRACE, __FUNCTION__, __LINE__, "IddCx acquire returned hr=0x%08x frame=%u dirty=%u moves=%u surface=%p",
+             hr, buffer.MetaData.PresentationFrameNumber,
+             buffer.MetaData.DirtyRectCount, buffer.MetaData.MoveRegionCount,
+             buffer.MetaData.pSurface);
+@@ -477,7 +477,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
+ 
+       hr = IddCxSwapChainReleaseAndAcquireBuffer2(m_hSwapChain, &acquireIn, &buffer);
+       if (hr != E_PENDING)
+-        DEBUG_INFO("IddCx acquire2 returned hr=0x%08x frame=%u dirty=%u surface=%p",
++        g_debug.Log(FAILED(hr) ? CDebug::LEVEL_INFO : CDebug::LEVEL_TRACE, __FUNCTION__, __LINE__, "IddCx acquire2 returned hr=0x%08x frame=%u dirty=%u surface=%p",
+           hr, buffer.MetaData.PresentationFrameNumber,
+           buffer.MetaData.DirtyRectCount, buffer.MetaData.pSurface);
+       if (SUCCEEDED(hr))
+@@ -496,7 +496,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
+ 
+       hr = IddCxSwapChainReleaseAndAcquireBuffer(m_hSwapChain, &buffer);
+       if (hr != E_PENDING)
+-        DEBUG_INFO("IddCx acquire legacy returned hr=0x%08x frame=%u dirty=%u moves=%u surface=%p",
++        g_debug.Log(FAILED(hr) ? CDebug::LEVEL_INFO : CDebug::LEVEL_TRACE, __FUNCTION__, __LINE__, "IddCx acquire legacy returned hr=0x%08x frame=%u dirty=%u moves=%u surface=%p",
+           hr, buffer.MetaData.PresentationFrameNumber,
+           buffer.MetaData.DirtyRectCount, buffer.MetaData.MoveRegionCount,
+           buffer.MetaData.pSurface);
+@@ -511,7 +511,9 @@ bool CSwapChainProcessor::SwapChainThreadCore()
+ 
+     if (hr == E_PENDING)
+     {
+-      if (!m_dx12Device && (++pendingPolls == 1 || (pendingPolls % 300) == 0))
++      /* pendingPolls restarts at every frame, so "== 1" fires once per frame:
++       * only a long wait (300 polls, ~5 s) is worth an INFO line */
++      if (!m_dx12Device && (pendingPolls++ % 300) == 299)
+         DEBUG_INFO("IddCx swapchain pending (polls=%u, systemMemory=%u, legacyAcquire=1)",
+           pendingPolls, swapChainInSystemMemory);
+ 
+@@ -840,7 +842,7 @@ bool CSwapChainProcessor::SwapChainNewFrameSystem(const IDDCX_SYSTEM_BUFFER_INFO
+   m_nbDirtyRects = nbDirtyRects;
+ 
+   const LONG frames = InterlockedIncrement(&m_systemFrameCount);
+-  if (frames == 1 || (frames % 120) == 0)
++  if (frames == 1 || (frames % 600) == 0)
+     DEBUG_INFO("System-buffer frame %ld: %ux%u srcPitch=%u dstPitch=%u format=0x%x dirty=%u rows=%llu rowBytes=%llu",
+       frames, sysBuffer.Width, sysBuffer.Height, sysBuffer.Pitch, buffer.pitch,
+       sysBuffer.Format, nbDirtyRects, (unsigned long long)rows, (unsigned long long)rowBytes);
+@@ -905,7 +907,7 @@ bool CSwapChainProcessor::SwapChainNewFrameD3D11(ComPtr<IDXGIResource> acquiredB
+ 
+   D3D11_TEXTURE2D_DESC desc = {};
+   texture->GetDesc(&desc);
+-  DEBUG_INFO("D3D11 fallback frame: %ux%u format=0x%x sample=%u/%u dirty=%u",
++  DEBUG_TRACE("D3D11 fallback frame: %ux%u format=0x%x sample=%u/%u dirty=%u",
+     desc.Width, desc.Height, desc.Format, desc.SampleDesc.Count,
+     desc.SampleDesc.Quality, dirtyRectCount);
+ 
+@@ -1275,7 +1277,7 @@ bool CSwapChainProcessor::SwapChainNewFrameD3D11(ComPtr<IDXGIResource> acquiredB
+   }
+ 
+   const LONG frames = InterlockedIncrement(&m_systemFrameCount);
+-  if (frames == 1 || (frames % 30) == 0)
++  if (frames == 1 || (frames % 600) == 0)
+     DEBUG_INFO("D3D11 fallback frame %ld: %ux%u srcPitch=%u dstPitch=%u format=0x%x dirty=%u copy=%s rects=%u copiedRows=%llu copiedBytes=%llu rows=%llu rowBytes=%llu first=0x%08x center=0x%08x sampleNonZero=%u/%u sampleHash=0x%llx",
+       frames, desc.Width, desc.Height, mapped.RowPitch, buffer.pitch,
+       desc.Format, nbDirtyRects, copyFullFrame ? "full" : "dirty", copiedRects,
