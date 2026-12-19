@@ -1,8 +1,8 @@
 diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
-index 05405ac1a13..64ad87a81b6 100644
+index 05405ac1a13..d84bdb811a2 100644
 --- a/src/virtio/vulkan/vn_common.c
 +++ b/src/virtio/vulkan/vn_common.c
-@@ -228,13 +228,80 @@ vn_relax_get_profile(enum vn_relax_reason reason)
+@@ -228,13 +228,98 @@ vn_relax_get_profile(enum vn_relax_reason reason)
     UNREACHABLE("unhandled vn_relax_reason");
  }
  
@@ -10,9 +10,16 @@ index 05405ac1a13..64ad87a81b6 100644
 +void vn_renderer_helios_diag_log(const char *fmt, ...);
 +
 +/* The renderer's ring monitor sets ALIVE at least every
-+ * VN_WATCHDOG_REPORT_PERIOD_US (3 s); allow three periods plus slack.
++ * VN_WATCHDOG_REPORT_PERIOD_US (3 s). Declaring the renderer lost kills every
++ * Vulkan client (DWM included), so be generous: ten periods.
 + */
-+#define HELIOS_RENDERER_LOST_NS (10ll * 1000 * 1000 * 1000)
++#define HELIOS_RENDERER_LOST_NS (30ll * 1000 * 1000 * 1000)
++/* Polls further apart than this mean nobody was watching (an idle process, a
++ * paused VM, a sleeping host): ALIVE may have been cleared long before and the
++ * monitor's next report is up to a period away, so restart the clock instead
++ * of judging time that was not observed.
++ */
++#define HELIOS_POLL_GAP_NS (5ll * 1000 * 1000 * 1000)
 +
 +static void
 +helios_watchdog_poll(struct vn_instance *instance)
@@ -22,26 +29,37 @@ index 05405ac1a13..64ad87a81b6 100644
 +      return;
 +
 +   struct vn_ring *ring = instance->ring.ring;
-+   const int64_t now = os_time_get_nano();
-+   int_fast64_t cleared = atomic_load(&watchdog->alive_cleared_ns);
-+   if (!cleared) {
-+      /* first wait of this instance: start the clock */
-+      atomic_compare_exchange_strong(&watchdog->alive_cleared_ns, &cleared,
-+                                     now);
++   if (!ring)
 +      return;
-+   }
 +
-+   const uint32_t status = vn_ring_load_status(ring);
-+   const char *why = NULL;
-+   if (status & VK_RING_STATUS_FATAL_BIT_MESA) {
-+      why = "ring fatal";
-+   } else if (status & VK_RING_STATUS_ALIVE_BIT_MESA) {
-+      vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
-+      atomic_store(&watchdog->alive_cleared_ns, now);
++   /* Concurrent pollers raced: one cleared ALIVE and stored a fresh time while
++    * another, holding the stale time, then saw ALIVE unset and declared the
++    * renderer lost. Let one thread poll at a time; the others skip, the
++    * poller's result covers them.
++    */
++   if (atomic_exchange(&watchdog->polling, true))
 +      return;
-+   } else if (now - cleared > HELIOS_RENDERER_LOST_NS) {
-+      why = "renderer stopped reporting ALIVE";
++
++   const int64_t now = os_time_get_nano();
++   const int64_t last = watchdog->last_poll_ns;
++   watchdog->last_poll_ns = now;
++   const int_fast64_t cleared = atomic_load(&watchdog->alive_cleared_ns);
++   const char *why = NULL;
++   if (!cleared || now - last > HELIOS_POLL_GAP_NS || now < cleared) {
++      /* first poll of this instance, or a gap: (re)start the clock */
++      atomic_store(&watchdog->alive_cleared_ns, now);
++   } else {
++      const uint32_t status = vn_ring_load_status(ring);
++      if (status & VK_RING_STATUS_FATAL_BIT_MESA) {
++         why = "ring fatal";
++      } else if (status & VK_RING_STATUS_ALIVE_BIT_MESA) {
++         vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
++         atomic_store(&watchdog->alive_cleared_ns, now);
++      } else if (now - cleared > HELIOS_RENDERER_LOST_NS) {
++         why = "renderer stopped reporting ALIVE";
++      }
 +   }
++   atomic_store(&watchdog->polling, false);
 +   if (!why)
 +      return;
 +
@@ -83,7 +101,7 @@ index 05405ac1a13..64ad87a81b6 100644
  
     return (struct vn_relax_state){
        .instance = instance,
-@@ -260,6 +327,21 @@ vn_relax(struct vn_relax_state *state)
+@@ -260,6 +345,21 @@ vn_relax(struct vn_relax_state *state)
     }
  
     state->warn = false;
@@ -105,7 +123,7 @@ index 05405ac1a13..64ad87a81b6 100644
     if (unlikely(*iter % (1 << warn_order) == 0)) {
        struct vn_instance *instance = state->instance;
        state->warn = true;
-@@ -289,6 +371,7 @@ vn_relax(struct vn_relax_state *state)
+@@ -289,6 +389,7 @@ vn_relax(struct vn_relax_state *state)
           abort();
        }
     }
@@ -114,10 +132,10 @@ index 05405ac1a13..64ad87a81b6 100644
     const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
     os_time_sleep(base_sleep_us << shift);
 diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
-index 92117977ab5..16574735391 100644
+index 92117977ab5..509d3846fd0 100644
 --- a/src/virtio/vulkan/vn_common.h
 +++ b/src/virtio/vulkan/vn_common.h
-@@ -230,6 +230,15 @@ struct vn_watchdog {
+@@ -230,6 +230,21 @@ struct vn_watchdog {
     mtx_t mutex;
     atomic_int tid;
     atomic_bool alive;
@@ -130,10 +148,16 @@ index 92117977ab5..16574735391 100644
 +    */
 +   atomic_int_fast64_t alive_cleared_ns;
 +   atomic_bool lost;
++   /* One poller at a time (a try-flag, not the mutex above, which upstream's
++    * watchdog election holds for long stretches); last_poll_ns is guarded by
++    * it.
++    */
++   atomic_bool polling;
++   int64_t last_poll_ns;
  };
  
  enum vn_relax_reason {
-@@ -414,6 +423,8 @@ vn_watchdog_init(struct vn_watchdog *watchdog)
+@@ -414,6 +429,8 @@ vn_watchdog_init(struct vn_watchdog *watchdog)
  
     /* initialized to be alive to avoid vn_watchdog_timout false alarm */
     watchdog->alive = true;
@@ -142,7 +166,7 @@ index 92117977ab5..16574735391 100644
  }
  
  static inline void
-@@ -428,6 +439,14 @@ vn_relax_init(struct vn_instance *instance, enum vn_relax_reason reason);
+@@ -428,6 +445,14 @@ vn_relax_init(struct vn_instance *instance, enum vn_relax_reason reason);
  void
  vn_relax(struct vn_relax_state *state);
  
