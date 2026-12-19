@@ -272,7 +272,37 @@ function Install-LookingGlass {
     Log ("LGIddHelper service: " + $(if ($svc) { $svc.Status } else { 'missing' }))
 }
 
+function Remove-StaleHeliosRuntimes {
+    # Helios's installer retires the previous version's runtime only when an update finishes
+    # in one pass. A kit update usually takes two (the same INF forces a restart in between),
+    # and by the second pass install-state.json already names the new folder, so the old
+    # Vulkan/OpenCL registrations stay and every program sees the GPU twice. Remove the
+    # registrations and runtime folders of any Helios package other than the installed one.
+    try { $state = Get-Content -LiteralPath (Join-Path $env:ProgramData 'Helios\install-state.json') -Raw | ConvertFrom-Json } catch { return }
+    if (-not [string]$state.installRoot) { return }
+    $current = [IO.Path]::GetFullPath([string]$state.installRoot).TrimEnd('\')
+    $base = Join-Path $env:ProgramFiles 'Helios'
+    foreach ($key in 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers', 'HKLM:\SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers',
+                     'HKLM:\SOFTWARE\Khronos\OpenCL\Vendors', 'HKLM:\SOFTWARE\WOW6432Node\Khronos\OpenCL\Vendors') {
+        $item = Get-Item -LiteralPath $key -ErrorAction SilentlyContinue
+        if (-not $item) { continue }
+        foreach ($name in @($item.Property)) {
+            if ($name.StartsWith("$base\helios-", [StringComparison]::OrdinalIgnoreCase) -and
+                -not $name.StartsWith("$current\", [StringComparison]::OrdinalIgnoreCase)) {
+                Remove-ItemProperty -LiteralPath $key -Name $name
+                Log "Removed the old Helios registration $name"
+            }
+        }
+    }
+    foreach ($dir in @(Get-ChildItem -LiteralPath $base -Directory -Filter 'helios-*' -ErrorAction SilentlyContinue)) {
+        if ($dir.FullName.TrimEnd('\') -ieq $current) { continue }
+        try { Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop; Log "Removed the old Helios runtime $($dir.FullName)" }
+        catch { Log "The old Helios runtime $($dir.FullName) is still in use; it is no longer registered and can be deleted later." }
+    }
+}
+
 function Finish-Setup {
+    try { Remove-StaleHeliosRuntimes } catch { Log "Could not clean up old Helios runtimes: $($_.Exception.Message)" }
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Set-Content -LiteralPath (Join-Path $Root 'done.txt') -Value (Get-Date -Format o)
     Remove-Item -LiteralPath (Join-Path $Root 'restarts.txt') -ErrorAction SilentlyContinue
@@ -405,6 +435,25 @@ if ($st -and $st.status -eq 'finished') {
                 throw "Updating the Helios driver failed (exit $($p.ExitCode)); full log: $heliosLog"
             }
             $restart = $p.ExitCode -eq 3010
+            $after = Get-HeliosStatus
+            if ($after -and [string]$after.status -eq 'driver-restart-required') {
+                # The usual case for a kit update: the new driver has the same INF as the old one,
+                # so Helios removed the old package and installs the new one only after a restart.
+                # Nothing would run that second pass (a Repair run registers no startup task), so
+                # hand over to the same restart sequence a first install uses. The -Automatic run
+                # sees the pending replacement, registers Helios's startup task and asks for the
+                # restart; Looking Glass and the build id are recorded once Helios says finished.
+                Log 'The driver update finishes over the next restarts (Windows restarts twice).'
+                Register-ResumeTask
+                $p = Start-Process -FilePath (Join-Path $Prebuilt 'HeliosSetup.exe') -ArgumentList '--silent', '--automatic', '--log', "`"$heliosLog`"" -Wait -PassThru
+                Log "HeliosSetup.exe (automatic) exit code $($p.ExitCode)"
+                if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+                    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+                    throw "Updating the Helios driver failed (exit $($p.ExitCode)); full log: $heliosLog"
+                }
+                Step
+                exit 0
+            }
         }
     } elseif ($id) {
         Log "Note: this Helios driver wasn't installed by the kit, so it is left as it is. To replace it with the kit's build, run $(Join-Path $Prebuilt 'HeliosSetup.exe') yourself."

@@ -113,6 +113,7 @@ the viewer and the container settings; the Windows drivers stay as they are. To 
 run `Setup.cmd` again in Windows (Win+R, `\\host.lan\Data\winboat-helios-guest\Setup.cmd`). It builds
 the new drivers, then replaces the installed ones. Save your work and close programs first: replacing
 the GPU driver closes everything that uses the GPU, and the screen goes black for a moment.
+Windows usually restarts two or three times to finish the update; the rest happens by itself.
 
 ## If something goes wrong
 
