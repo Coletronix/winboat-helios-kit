@@ -1,3 +1,216 @@
+diff --git a/src/virtio/vulkan/vn_common.c b/src/virtio/vulkan/vn_common.c
+index 05405ac1a13..64ad87a81b6 100644
+--- a/src/virtio/vulkan/vn_common.c
++++ b/src/virtio/vulkan/vn_common.c
+@@ -228,13 +228,80 @@ vn_relax_get_profile(enum vn_relax_reason reason)
+    UNREACHABLE("unhandled vn_relax_reason");
+ }
+ 
++#if DETECT_OS_WINDOWS
++void vn_renderer_helios_diag_log(const char *fmt, ...);
++
++/* The renderer's ring monitor sets ALIVE at least every
++ * VN_WATCHDOG_REPORT_PERIOD_US (3 s); allow three periods plus slack.
++ */
++#define HELIOS_RENDERER_LOST_NS (10ll * 1000 * 1000 * 1000)
++
++static void
++helios_watchdog_poll(struct vn_instance *instance)
++{
++   struct vn_watchdog *watchdog = &instance->ring.watchdog;
++   if (atomic_load(&watchdog->lost))
++      return;
++
++   struct vn_ring *ring = instance->ring.ring;
++   const int64_t now = os_time_get_nano();
++   int_fast64_t cleared = atomic_load(&watchdog->alive_cleared_ns);
++   if (!cleared) {
++      /* first wait of this instance: start the clock */
++      atomic_compare_exchange_strong(&watchdog->alive_cleared_ns, &cleared,
++                                     now);
++      return;
++   }
++
++   const uint32_t status = vn_ring_load_status(ring);
++   const char *why = NULL;
++   if (status & VK_RING_STATUS_FATAL_BIT_MESA) {
++      why = "ring fatal";
++   } else if (status & VK_RING_STATUS_ALIVE_BIT_MESA) {
++      vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
++      atomic_store(&watchdog->alive_cleared_ns, now);
++      return;
++   } else if (now - cleared > HELIOS_RENDERER_LOST_NS) {
++      why = "renderer stopped reporting ALIVE";
++   }
++   if (!why)
++      return;
++
++   if (!atomic_exchange(&watchdog->lost, true)) {
++      vn_log(instance, "renderer lost (%s, %lld ms since ALIVE); reporting "
++             "VK_ERROR_DEVICE_LOST", why, (long long)((now - cleared) / 1000000));
++      vn_renderer_helios_diag_log("renderer lost (%s, %lld ms since ALIVE); "
++                                  "waits now return VK_ERROR_DEVICE_LOST",
++                                  why, (long long)((now - cleared) / 1000000));
++   }
++}
++#endif
++
++bool
++vn_instance_renderer_lost(struct vn_instance *instance)
++{
++#if DETECT_OS_WINDOWS
++   helios_watchdog_poll(instance);
++   return atomic_load(&instance->ring.watchdog.lost);
++#else
++   (void)instance;
++   return false;
++#endif
++}
++
+ struct vn_relax_state
+ vn_relax_init(struct vn_instance *instance, enum vn_relax_reason reason)
+ {
+    struct vn_ring *ring = instance->ring.ring;
+    struct vn_watchdog *watchdog = &instance->ring.watchdog;
++#if DETECT_OS_WINDOWS
++   /* Windows uses helios_watchdog_poll(), which owns the ALIVE bit. */
++   (void)ring;
++   (void)watchdog;
++#else
+    if (vn_watchdog_acquire(watchdog, true))
+       vn_ring_unset_status_bits(ring, VK_RING_STATUS_ALIVE_BIT_MESA);
++#endif
+ 
+    return (struct vn_relax_state){
+       .instance = instance,
+@@ -260,6 +327,21 @@ vn_relax(struct vn_relax_state *state)
+    }
+ 
+    state->warn = false;
++#if DETECT_OS_WINDOWS
++   helios_watchdog_poll(state->instance);
++   if (atomic_load(&state->instance->ring.watchdog.lost)) {
++      /* Let the caller see the loss right away instead of sleeping; every
++       * vn_relax() caller checks vn_instance_renderer_lost().
++       */
++      state->warn = true;
++      return;
++   }
++   if (unlikely(*iter % (1 << warn_order) == 0)) {
++      state->warn = true;
++      vn_log(state->instance, "stuck in %s wait with iter at %d",
++             state->reason_str, *iter);
++   }
++#else
+    if (unlikely(*iter % (1 << warn_order) == 0)) {
+       struct vn_instance *instance = state->instance;
+       state->warn = true;
+@@ -289,6 +371,7 @@ vn_relax(struct vn_relax_state *state)
+          abort();
+       }
+    }
++#endif
+ 
+    const uint32_t shift = util_last_bit(*iter) - busy_wait_order - 1;
+    os_time_sleep(base_sleep_us << shift);
+diff --git a/src/virtio/vulkan/vn_common.h b/src/virtio/vulkan/vn_common.h
+index 92117977ab5..16574735391 100644
+--- a/src/virtio/vulkan/vn_common.h
++++ b/src/virtio/vulkan/vn_common.h
+@@ -230,6 +230,15 @@ struct vn_watchdog {
+    mtx_t mutex;
+    atomic_int tid;
+    atomic_bool alive;
++   /* Windows (Helios): time-based renderer liveness. The iteration-based
++    * check above assumes ~160 us sleeps, but Windows Sleep() granularity is
++    * ~15.6 ms, which stretches the first check from ~3.5 s to minutes and
++    * the final abort to well over 15 minutes. alive_cleared_ns is when a
++    * waiter last saw and cleared the ALIVE bit; lost latches once the
++    * renderer has failed to set it again for HELIOS_RENDERER_LOST_NS.
++    */
++   atomic_int_fast64_t alive_cleared_ns;
++   atomic_bool lost;
+ };
+ 
+ enum vn_relax_reason {
+@@ -414,6 +423,8 @@ vn_watchdog_init(struct vn_watchdog *watchdog)
+ 
+    /* initialized to be alive to avoid vn_watchdog_timout false alarm */
+    watchdog->alive = true;
++   watchdog->alive_cleared_ns = 0;
++   watchdog->lost = false;
+ }
+ 
+ static inline void
+@@ -428,6 +439,14 @@ vn_relax_init(struct vn_instance *instance, enum vn_relax_reason reason);
+ void
+ vn_relax(struct vn_relax_state *state);
+ 
++/* True once the renderer behind this instance is known to be gone (its ring
++ * went FATAL, or stopped reporting ALIVE). Also runs the (cheap) liveness
++ * check. Wait loops must stop waiting and report VK_ERROR_DEVICE_LOST
++ * instead of spinning forever; queue submission refuses with it.
++ */
++bool
++vn_instance_renderer_lost(struct vn_instance *instance);
++
+ void
+ vn_relax_fini(struct vn_relax_state *state);
+ 
+diff --git a/src/virtio/vulkan/vn_query_pool.c b/src/virtio/vulkan/vn_query_pool.c
+index 383eea694b9..1f5c3ba9b9c 100644
+--- a/src/virtio/vulkan/vn_query_pool.c
++++ b/src/virtio/vulkan/vn_query_pool.c
+@@ -305,8 +305,9 @@ vn_query_feedback_wait_ready(struct vn_device *dev,
+       while (!avail[j]) {
+          vn_relax(&relax_state);
+ 
+-         /* Wait until warn order is reached. */
+-         if (vn_relax_warn(&relax_state)) {
++         /* Wait until warn order is reached (or the renderer is gone). */
++         if (vn_relax_warn(&relax_state) ||
++             vn_instance_renderer_lost(dev->instance)) {
+             vn_relax_fini(&relax_state);
+             return false;
+          }
+diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
+index 3abfc4ea0da..acdc2221486 100644
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -1616,6 +1616,10 @@ helios_wait_for_timeline_value(VkDevice dev_handle,
+       if (result != VK_SUCCESS || current >= value)
+          break;
+       vn_relax(&relax_state);
++      if (vn_instance_renderer_lost(dev->instance)) {
++         result = VK_ERROR_DEVICE_LOST;
++         break;
++      }
+    }
+ 
+    vn_relax_fini(&relax_state);
+@@ -1888,6 +1892,13 @@ vn_queue_submit(struct vn_queue_submission *submit)
+     * - fence is an external fence
+     * - has an external signal semaphore
+     */
++   /* Helios submits through the kernel driver, whose fences keep completing
++    * after the host renderer has died; report the loss here so D3D12 apps
++    * (vkd3d-proton) see the device as removed instead of rendering nothing.
++    */
++   if (unlikely(vn_instance_renderer_lost(instance)))
++      return vn_error(instance, VK_ERROR_DEVICE_LOST);
++
+    phase_t0 = os_time_get_nano();
+    result = vn_queue_submission_prepare_submit(submit);
+    phase_prepare_ns = os_time_get_nano() - phase_t0;
+@@ -3033,6 +3044,8 @@ vn_update_sync_result(struct vn_device *dev,
+          result = VK_TIMEOUT;
+       else
+          vn_relax(relax_state);
++      if (vn_instance_renderer_lost(dev->instance))
++         result = VK_ERROR_DEVICE_LOST;
+       break;
+    default:
+       assert(result == VK_SUCCESS || result < 0);
 diff --git a/src/virtio/vulkan/vn_renderer_helios.c b/src/virtio/vulkan/vn_renderer_helios.c
 index 18533cc8742..26ccd7c5df0 100644
 --- a/src/virtio/vulkan/vn_renderer_helios.c
@@ -78,3 +291,37 @@ index 18533cc8742..26ccd7c5df0 100644
  
     mtx_lock(&helios->dev_mutex);
     helios_ioctl_release_blob(helios, hbo->ctx_id, bo->res_id);
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+index ca9b5f14aab..071bb8e870b 100644
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -319,7 +319,8 @@ vn_ring_wait_seqno(struct vn_ring *ring, uint32_t seqno)
+        */
+       if (unlikely(!helios_ring_shared_valid(ring) ||
+                    (vn_ring_load_status(ring) &
+-                    VK_RING_STATUS_FATAL_BIT_MESA))) {
++                    VK_RING_STATUS_FATAL_BIT_MESA) ||
++                   vn_instance_renderer_lost(ring->instance))) {
+          vn_log(NULL, "vn_ring_wait_seqno: fatal/torn ring; abandoning wait "
+                       "(seqno %u)", seqno);
+ #if DETECT_OS_WINDOWS
+@@ -413,7 +414,8 @@ vn_ring_wait_space(struct vn_ring *ring, uint32_t size)
+          vn_relax_init(ring->instance, VN_RELAX_REASON_RING_SPACE);
+       do {
+          vn_relax(&relax_state);
+-         if (vn_ring_has_space(ring, size, &head)) {
++         if (vn_ring_has_space(ring, size, &head) ||
++             vn_instance_renderer_lost(ring->instance)) {
+             vn_relax_fini(&relax_state);
+             return head;
+          }
+@@ -635,7 +637,8 @@ vn_ring_submit_internal(struct vn_ring *ring,
+ 
+    vn_ring_store_tail(ring);
+    const VkRingStatusFlagsMESA status = vn_ring_load_status(ring);
+-   if (status & VK_RING_STATUS_FATAL_BIT_MESA) {
++   if ((status & VK_RING_STATUS_FATAL_BIT_MESA) ||
++       vn_instance_renderer_lost(ring->instance)) {
+       vn_log(NULL, "vn_ring_submit fatal status; reporting device lost");
+ #if DETECT_OS_WINDOWS
+       {
