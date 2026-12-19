@@ -202,6 +202,12 @@ def apply(a):
     env["ARGUMENTS"] = args
     old_shm = mark.get("shm")
     mark["shm"] = a.shm
+    # QEMU runs with -rtc base=localtime, but the container's local time is UTC, so
+    # Windows (which reads the clock as local time) boots hours off until a time sync
+    # steps it back. Give the container the host's time zone unless one is set.
+    if a.tz and (env.get("TZ") in (None, "") or env.get("TZ") == mark.get("tz")):
+        env["TZ"] = a.tz
+        mark["tz"] = a.tz
     env[MARK] = json.dumps(mark)
 
     ports = s.setdefault("ports", []) or []
@@ -253,6 +259,8 @@ def remove(a):
     for k in list(env):
         if k in ALL_KEYS:
             del env[k]
+    if mark.get("tz") and env.get("TZ") == mark["tz"]:
+        del env["TZ"]
     env["HOST_PORTS"] = csv_remove(env.get("HOST_PORTS"), "5930")
     env["ARGUMENTS"] = strip_lg_args(str(env.get("ARGUMENTS") or ""), mark, a.shm)
     if "id=lgmem" in env["ARGUMENTS"] or "-spice " in env["ARGUMENTS"]:
@@ -313,6 +321,7 @@ def main():
     ap.add_argument("--nvidia-uuid", default="")
     ap.add_argument("--shm", default="/dev/shm/looking-glass")
     ap.add_argument("--spice-port", type=int, default=5930)
+    ap.add_argument("--tz", default="", help="time zone for the container (e.g. Europe/Berlin)")
     bp = sub.add_parser("set-bootstrap")
     bp.add_argument("--compose", required=True)
     bp.add_argument("--value", choices=["Y", "N"], required=True)

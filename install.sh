@@ -395,6 +395,15 @@ PY
   return 1
 }
 
+# The host's time zone name (e.g. Europe/Berlin), or nothing if it can't be told.
+host_tz() {
+  local tz=""
+  command -v timedatectl >/dev/null && tz=$(timedatectl show -p Timezone --value 2>/dev/null || true)
+  [ -n "$tz" ] || tz=$(readlink /etc/localtime 2>/dev/null | sed -n 's|.*/zoneinfo/||p' || true)
+  [ -z "$tz" ] && [ -r /etc/timezone ] && tz=$(head -1 /etc/timezone)
+  [[ "$tz" =~ ^[A-Za-z0-9_+/-]+$ ]] && printf '%s' "$tz" || true
+}
+
 winboat_running() { pgrep -x winboat >/dev/null 2>&1; }
 
 # ---------------------------------------------------------------- commands
@@ -436,7 +445,7 @@ cmd_install() {
   cp "$COMPOSE" "$bak"; info "compose backup: $bak"
   "${PATCH[@]}" apply --compose "$COMPOSE" --image "$IMAGE" --vendor "$VENDOR" --render-node "$RENDER" \
     --vram-mib "$VRAM_MIB" --bootstrap "$([ $rerun = 1 ] && echo N || echo Y)" --nvidia-cdi "$NV_CDI" --nvidia-uuid "$NV_UUID" \
-    --shm "$SHM" --spice-port "$SPICE_PORT"
+    --shm "$SHM" --spice-port "$SPICE_PORT" --tz "$(host_tz)"
   if [ $rerun = 1 ]; then
     [ "$RES_GIVEN" = 1 ] && warn "--resolution only takes effect during the Windows part; change it in Windows' display settings instead"
     recreate "new settings"
