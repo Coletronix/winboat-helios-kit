@@ -76,9 +76,18 @@ def load(path):
 
 
 def save(path, data):
+    # The compose file holds WinBoat's Windows password: keep its permissions (0600 if new).
     tmp = path + ".helios-tmp"
-    with open(tmp, "w") as f:
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    with os.fdopen(fd, "w") as f:
         yaml.safe_dump(data, f, sort_keys=False, default_flow_style=False, width=100000)
+    os.chmod(tmp, mode)  # os.open's mode is filtered by the umask
     os.replace(tmp, path)
 
 
@@ -92,7 +101,8 @@ def svc(data):
 def env_of(s):
     env = s.get("environment")
     if isinstance(env, list):  # "KEY=value" list form -> map
-        env = dict(e.split("=", 1) if "=" in e else (e, "") for e in env)
+        # A bare "KEY" passes the host's value through; in map form that is "KEY: null".
+        env = dict(e.split("=", 1) if "=" in e else (e, None) for e in env)
     if env is None:
         env = {}
     s["environment"] = env
@@ -116,13 +126,49 @@ def is_shm_volume(v, shm):
     return isinstance(v, str) and v.startswith(shm + ":")
 
 
+def mark_of(env):
+    try:
+        m = json.loads(env.get(MARK) or "{}")
+        return m if isinstance(m, dict) else {}
+    except ValueError:
+        return {}
+
+
+def strip_lg_args(args, mark, shm):
+    """Remove the Looking Glass QEMU arguments: exactly what apply() recorded, else today's string."""
+    for lg in (mark.get("lg_args"), LG_ARGS.format(shm=mark.get("shm") or shm), LG_ARGS.format(shm=shm)):
+        if lg and lg in args:
+            args = args.replace(lg, "")
+    return " ".join(args.split())
+
+
+def drop_nvidia_reservation(s):
+    """Remove deploy.resources.reservations.devices, pruning the parents it leaves empty."""
+    dep = s.get("deploy")
+    if not isinstance(dep, dict):
+        if "deploy" in s and dep is None:
+            del s["deploy"]
+        return
+    res = dep.get("resources")
+    rsv = res.get("reservations") if isinstance(res, dict) else None
+    if isinstance(rsv, dict):
+        rsv.pop("devices", None)
+        if not rsv:
+            del res["reservations"]
+    if isinstance(res, dict) and not res:
+        del dep["resources"]
+    if not dep:
+        del s["deploy"]
+
+
 def apply(a):
     data = load(a.compose)
     s = svc(data)
     env = env_of(s)
 
+    mark = mark_of(env)
     if MARK not in env:
-        env[MARK] = json.dumps({"image": s.get("image", "")})
+        mark = {"image": s.get("image", "")}
     s["image"] = a.image
 
     for k in list(env):
@@ -145,16 +191,25 @@ def apply(a):
         env["VK_LOADER_DRIVERS_SELECT"] = VENDOR_SELECT[a.vendor]
 
     env["HOST_PORTS"] = csv_add(env.get("HOST_PORTS"), "5930")
-    args = str(env.get("ARGUMENTS") or "")
-    if "id=lgmem" not in args:
-        env["ARGUMENTS"] = (args + " " + LG_ARGS.format(shm=a.shm)).strip()
+    args = strip_lg_args(str(env.get("ARGUMENTS") or ""), mark, a.shm)
+    lg = LG_ARGS.format(shm=a.shm)
+    if "id=lgmem" in args:
+        print("warning: ARGUMENTS already has a Looking Glass memory device the kit did not add; leaving it",
+              file=sys.stderr)
+    else:
+        args = (args + " " + lg).strip()
+        mark["lg_args"] = lg
+    env["ARGUMENTS"] = args
+    old_shm = mark.get("shm")
+    mark["shm"] = a.shm
+    env[MARK] = json.dumps(mark)
 
     ports = s.setdefault("ports", []) or []
     s["ports"] = [p for p in ports if not str(p).endswith(":5930/tcp")]
     s["ports"].append(f"127.0.0.1:{a.spice_port}:5930/tcp")
 
     vols = s.setdefault("volumes", []) or []
-    s["volumes"] = [v for v in vols if not is_shm_volume(v, a.shm)]
+    s["volumes"] = [v for v in vols if not is_shm_volume(v, a.shm) and not (old_shm and is_shm_volume(v, old_shm))]
     s["volumes"].append({"type": "bind", "source": a.shm, "target": a.shm,
                          "bind": {"create_host_path": False}})
 
@@ -164,9 +219,13 @@ def apply(a):
     if a.vendor == "nvidia" and a.nvidia_cdi:
         devs.append(a.nvidia_cdi)
     s["devices"] = devs
+    # A reservation from an earlier run (e.g. NVIDIA runtime, now CDI or another GPU) must go.
+    drop_nvidia_reservation(s)
     if a.vendor == "nvidia" and not a.nvidia_cdi and a.nvidia_uuid:
-        s.setdefault("deploy", {}).setdefault("resources", {}).setdefault("reservations", {})["devices"] = [
-            {"driver": "nvidia", "device_ids": [a.nvidia_uuid], "capabilities": ["gpu"]}]
+        s["deploy"] = s.get("deploy") or {}
+        res = s["deploy"]["resources"] = s["deploy"].get("resources") or {}
+        rsv = res["reservations"] = res.get("reservations") or {}
+        rsv["devices"] = [{"driver": "nvidia", "device_ids": [a.nvidia_uuid], "capabilities": ["gpu"]}]
 
     s.setdefault("stop_grace_period", "120s")
     save(a.compose, data)
@@ -187,25 +246,24 @@ def remove(a):
     env = env_of(s)
     if MARK not in env:
         sys.exit("error: this compose file was not changed by the Helios kit")
-    try:
-        old_image = json.loads(env[MARK]).get("image") or "ghcr.io/dockur/windows:6.03"
-    except ValueError:
-        old_image = "ghcr.io/dockur/windows:6.03"
+    mark = mark_of(env)
+    old_image = mark.get("image") or "ghcr.io/dockur/windows:6.03"
+    shm = mark.get("shm") or a.shm
     s["image"] = old_image
     for k in list(env):
         if k in ALL_KEYS:
             del env[k]
     env["HOST_PORTS"] = csv_remove(env.get("HOST_PORTS"), "5930")
-    args = str(env.get("ARGUMENTS") or "")
-    lg = LG_ARGS.format(shm=a.shm)
-    env["ARGUMENTS"] = args.replace(lg, "").strip()
+    env["ARGUMENTS"] = strip_lg_args(str(env.get("ARGUMENTS") or ""), mark, a.shm)
+    if "id=lgmem" in env["ARGUMENTS"] or "-spice " in env["ARGUMENTS"]:
+        # The stock image has no SPICE, so leftover Looking Glass arguments would stop QEMU.
+        print("warning: ARGUMENTS still has Looking Glass/SPICE options the kit could not match; "
+              "remove them by hand before starting WinBoat: " + env["ARGUMENTS"], file=sys.stderr)
     s["ports"] = [p for p in (s.get("ports") or []) if not str(p).endswith(":5930/tcp")]
-    s["volumes"] = [v for v in (s.get("volumes") or []) if not is_shm_volume(v, a.shm)]
+    s["volumes"] = [v for v in (s.get("volumes") or []) if not is_shm_volume(v, shm) and not is_shm_volume(v, a.shm)]
     s["devices"] = [d for d in (s.get("devices") or [])
                     if not (str(d).startswith("/dev/dri/") or str(d).startswith("nvidia.com/gpu="))]
-    if "deploy" in s:
-        res = s["deploy"].get("resources", {}).get("reservations", {})
-        res.pop("devices", None)
+    drop_nvidia_reservation(s)
     save(a.compose, data)
     print(old_image)
 
@@ -224,9 +282,21 @@ def show(a):
         "vram_mib": env.get("override_vram_size"),
         "username": env.get("USERNAME"),
         "password": str(env.get("PASSWORD") or ""),
-        "storage": next((str(v).split(":")[0] for v in (s.get("volumes") or [])
-                         if isinstance(v, str) and v.endswith(":/storage")), None),
+        "storage": vol_source(s, "/storage"),
+        # WinBoat's home-folder share, \\host.lan\Data in Windows (absent if sharing is off).
+        "shared": vol_source(s, "/shared"),
     }))
+
+
+def vol_source(s, target):
+    for v in s.get("volumes") or []:
+        if isinstance(v, dict) and v.get("target") == target:
+            return v.get("source")
+        if isinstance(v, str):
+            parts = v.split(":")
+            if len(parts) >= 2 and parts[1] == target:
+                return os.path.expanduser(os.path.expandvars(parts[0]))
+    return None
 
 
 def main():

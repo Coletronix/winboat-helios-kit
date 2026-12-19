@@ -59,6 +59,9 @@ function Get-Checkout([string]$Url, [string]$Ref, [string]$Destination) {
     if (-not (Test-Path -LiteralPath (Join-Path $Destination '.git'))) {
         Invoke-Checked git @('init', '-q', $Destination)
         Invoke-Checked git @('-C', $Destination, 'remote', 'add', 'origin', $Url)
+    } else {
+        # pins.txt may point somewhere else than when this checkout was made.
+        Invoke-Checked git @('-C', $Destination, 'remote', 'set-url', 'origin', $Url)
     }
     Invoke-Checked git @('-C', $Destination, 'fetch', '-q', '--depth', '1', 'origin', $Ref)
     # --force drops earlier local patches, so they apply cleanly again.
@@ -201,8 +204,20 @@ Step 'IVSHMEM driver (shared memory for Looking Glass; Red Hat-signed)'
 $ivDir = Join-Path $Root 'dl\ivshmem'
 New-Item -ItemType Directory -Force $ivDir | Out-Null
 $ivTar = Join-Path $ivDir 'ivshmem.tar.gz'
-if (-not (Test-Path -LiteralPath $ivTar)) { Invoke-WebRequest $pins.IVSHMEM_URL -OutFile $ivTar -UseBasicParsing }
-Invoke-Checked tar.exe @('-xzf', $ivTar, '-C', $ivDir)
+function Get-Ivshmem {
+    # Download to a .part file first: an interrupted download must not look finished.
+    $part = "$ivTar.part"
+    Remove-Item -LiteralPath $part -ErrorAction SilentlyContinue
+    Invoke-WebRequest $pins.IVSHMEM_URL -OutFile $part -UseBasicParsing
+    Move-Item -LiteralPath $part $ivTar -Force
+}
+if (-not (Test-Path -LiteralPath $ivTar)) { Get-Ivshmem }
+& tar.exe -xzf $ivTar -C $ivDir
+if ($LASTEXITCODE) {
+    Write-Host 'The saved IVSHMEM download is damaged; downloading it again'
+    Get-Ivshmem
+    Invoke-Checked tar.exe @('-xzf', $ivTar, '-C', $ivDir)
+}
 $ivOut = Join-Path $lgOut 'ivshmem'
 New-Item -ItemType Directory -Force $ivOut | Out-Null
 foreach ($ext in 'sys', 'cat', 'inf') {

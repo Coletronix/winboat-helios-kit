@@ -18,6 +18,8 @@
 # prebuilt kit made with './install.sh bundle', which carries the builds in
 # host/prebuilt and guest/prebuilt.
 set -euo pipefail
+# Globs below feed hashes (IMAGE_ID, GUEST_BUILD_ID): expand them in the same order everywhere.
+export LC_COLLATE=C
 
 KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 pin() { sed -n "s/^$1=//p" "$KIT/pins.txt"; }
@@ -36,7 +38,8 @@ APPDIR="$HOME/.local/share/winboat-helios"
 # Windows writes its finished build here (through WinBoat's \\host.lan\Data share
 # of the home folder), so a reinstall or './install.sh bundle' can reuse it.
 GUEST_BUILT="$APPDIR/guest-built"
-GUEST_STAGE="$HOME/winboat-helios-guest"
+GUEST_STAGE="$HOME/winboat-helios-guest"  # resolve_share() moves it under WinBoat's actual share
+SHARED="$HOME"
 PATCH=(python3 -I "$KIT/tools/patch_compose.py")
 if [ -d "$KIT/tools/pylib/yaml" ]; then export WINBOAT_HELIOS_PYLIB="$KIT/tools/pylib"
 elif [ -d "$APPDIR/pylib/yaml" ]; then export WINBOAT_HELIOS_PYLIB="$APPDIR/pylib"; fi
@@ -70,7 +73,7 @@ preflight() {
   fi
   local kv; kv=$(uname -r)
   info "kernel $kv, $(docker --version | sed 's/,.*//')"
-  local maj min; maj=${kv%%.*}; min=${kv#*.}; min=${min%%.*}
+  local maj min; maj=${kv%%[^0-9]*}; min=${kv#*.}; min=${min%%[^0-9]*}; min=${min:-0}
   if [ "$maj" -lt 6 ] || { [ "$maj" -eq 6 ] && [ "$min" -lt 12 ]; }; then
     warn "kernel older than 6.12: the KVM fix for 20-40ms hitches won't be available (everything else works)"
   fi
@@ -86,7 +89,9 @@ detect_gpu() {
     dev=$(readlink -f "$n/device"); vendor=$(cat "$n/device/vendor" 2>/dev/null || echo ?)
     drv=$(basename "$(readlink -f "$n/device/driver" 2>/dev/null)" 2>/dev/null || echo ?)
     case "$vendor" in
-      0x1002) label=amd score=3 ;;
+      0x1002) label=amd score=3
+              # An integrated Radeon (Ryzen APU) has a small VRAM carve-out; prefer a discrete card.
+              [ "$(cat "$n/device/mem_info_vram_total" 2>/dev/null || echo 0)" -lt 4294967296 ] && score=2 ;;
       0x10de) label=nvidia score=3 ;;
       0x8086) label=intel score=1
               # Arc cards have their own VRAM; integrated ones don't.
@@ -113,16 +118,23 @@ detect_gpu() {
       command -v nvidia-smi >/dev/null || die "nvidia-smi not found (proprietary NVIDIA driver required)"
       local bus line; bus=$(basename "$(readlink -f "$best/device")")
       line=$(nvidia-smi --query-gpu=pci.bus_id,uuid,memory.total --format=csv,noheader,nounits | awk -F', ' -v b="${bus,,}" 'tolower(substr($1,5))==b || tolower($1)==b')
-      [ -n "$line" ] || line=$(nvidia-smi --query-gpu=pci.bus_id,uuid,memory.total --format=csv,noheader,nounits | head -1)
+      [ -n "$line" ] || line=$(nvidia-smi --query-gpu=pci.bus_id,uuid,memory.total --format=csv,noheader,nounits | awk 'NR==1')
       NV_UUID=$(echo "$line" | awk -F', ' '{print $2}'); total_mib=$(echo "$line" | awk -F', ' '{print $3}')
-      if command -v nvidia-ctk >/dev/null && nvidia-ctk cdi list 2>/dev/null | grep "nvidia.com/gpu=$NV_UUID" >/dev/null; then
+      [[ "$NV_UUID" == GPU-* ]] || die "could not read the GPU's UUID from nvidia-smi"
+      [[ "$total_mib" =~ ^[0-9]+$ ]] || total_mib=0
+      # CDI devices need CDI support in Docker too (default from Docker 28; older ones need
+      # "features": {"cdi": true}); 'docker info' lists the spec directories only when it is on.
+      if command -v nvidia-ctk >/dev/null && nvidia-ctk cdi list 2>/dev/null | grep -F "nvidia.com/gpu=$NV_UUID" >/dev/null &&
+         docker info 2>/dev/null | grep -i 'CDI spec directories' >/dev/null; then
         NV_CDI="nvidia.com/gpu=$NV_UUID"
       elif docker info 2>/dev/null | grep -i 'Runtimes:.*nvidia' >/dev/null; then
         NV_CDI=""
       else
         die "NVIDIA needs the NVIDIA Container Toolkit set up for Docker (CDI spec or 'nvidia' runtime). See the README."
       fi ;;
-    intel) total_mib=0 ;;
+    intel) # Arc cards report their own VRAM; integrated GPUs share system RAM (0 here).
+      local lmem; lmem=$(cat "$best"/device/drm/card*/lmem_total_bytes 2>/dev/null | awk 'NR==1' || true)
+      [[ "$lmem" =~ ^[0-9]+$ ]] && total_mib=$(( lmem / 1048576 )) ;;
   esac
   if [ -z "$VRAM_MIB" ]; then
     if [ "$total_mib" -gt 0 ]; then
@@ -134,7 +146,7 @@ detect_gpu() {
       VRAM_MIB=$([ "$ram_gib" -ge 16 ] && echo 4096 || echo 2048)
     fi
   fi
-  local has=""; [ "$total_mib" -gt 0 ] && has=" (the card has $((total_mib / 1024)) GB)"
+  local has=""; [ "$total_mib" -ge 1024 ] && has=" (the card has $((total_mib / 1024)) GB)"
   info "using $RENDER ($VENDOR), $((VRAM_MIB / 1024)) GB video memory for Windows$has"
 }
 
@@ -147,8 +159,14 @@ setup_shm() {
   info "Looking Glass needs a shared-memory file ($SHM) that exists at every boot."
   info "This writes $TMPFILES and creates the file (needs sudo)."
   confirm "Continue?" || die "cancelled"
-  printf 'f %s 0660 %s %s -\n' "$SHM" "$(id -un)" "$(id -gn)" | sudo tee "$TMPFILES" >/dev/null
-  sudo systemd-tmpfiles --create "$TMPFILES"
+  if command -v systemd-tmpfiles >/dev/null; then
+    # Numeric ids: tmpfiles.d splits on whitespace, and directory group names can contain spaces.
+    printf 'f %s 0660 %s %s -\n' "$SHM" "$(id -u)" "$(id -g)" | sudo tee "$TMPFILES" >/dev/null
+    sudo systemd-tmpfiles --create "$TMPFILES"
+  else
+    warn "no systemd-tmpfiles: creating $SHM for this boot only; recreate it at boot (owner $(id -un), mode 0660)"
+    sudo install -o "$(id -u)" -g "$(id -g)" -m 0660 /dev/null "$SHM"
+  fi
   [ -f "$SHM" ] || die "could not create $SHM"
 }
 
@@ -236,7 +254,7 @@ EOF
 Type=Application
 Name=WinBoat (Looking Glass)
 Comment=Windows desktop with GPU acceleration
-Exec=$launcher
+Exec="$launcher"
 Icon=computer
 Categories=System;
 EOF
@@ -244,45 +262,83 @@ EOF
   case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) warn "$HOME/.local/bin is not on your PATH; run $launcher" ;; esac
 }
 
+resolve_share() {
+  # Windows reaches the kit through WinBoat's shared folder (\\host.lan\Data), which is the
+  # home folder by default but can be another folder, or turned off.
+  local sh; sh=$("${PATCH[@]}" show --compose "$COMPOSE" | python3 -c 'import json,sys;print(json.load(sys.stdin)["shared"] or "")')
+  if [ -z "$sh" ]; then
+    [ "${1:-}" = soft ] && { warn "WinBoat's shared folder is off; using $GUEST_STAGE"; return 0; }
+    die "WinBoat's shared folder is off (no ':/shared' volume in $COMPOSE). Turn on folder sharing in WinBoat's settings, then run this again."
+  fi
+  SHARED=$(realpath -m "$sh")
+  GUEST_STAGE="$SHARED/winboat-helios-guest"
+}
+
+# A path under $SHARED as Windows sees it (\\host.lan\Data\...), or nothing if it isn't shared.
+unc_of() {
+  local p; p=$(realpath -m "$1")
+  case "$p/" in "$SHARED"/*) ;; *) return 0 ;; esac
+  p=${p#"$SHARED"}; p=${p#/}
+  printf '\\\\host.lan\\Data%s' "$( [ -n "$p" ] && printf '\\%s' "$(sed 's|/|\\|g' <<<"$p")" )"
+}
+
 stage_guest() {
   rm -rf "$GUEST_STAGE"; cp -r "$KIT/guest" "$GUEST_STAGE"; cp "$KIT/pins.txt" "$GUEST_STAGE/"
   local prebuilt=""
   if [ -f "$GUEST_STAGE/prebuilt/HeliosSetup.exe" ]; then
     prebuilt=bundle
-  elif [ "$(tr -d '\r\n' < "$GUEST_BUILT/BUILD_ID" 2>/dev/null)" = "$GUEST_BUILD_ID" ]; then
+  elif [ "$(tr -d '\r\n' 2>/dev/null < "$GUEST_BUILT/BUILD_ID")" = "$GUEST_BUILD_ID" ]; then
     # A Windows build from an earlier run of this same kit version: reuse it.
     cp -r "$GUEST_BUILT" "$GUEST_STAGE/prebuilt"; prebuilt=saved
   fi
   mkdir -p "$GUEST_BUILT"
-  local creds; creds=$(winboat_creds)
+  local creds save; creds=$(winboat_creds); save=$(unc_of "$GUEST_BUILT")
+  [ -n "$save" ] || warn "$GUEST_BUILT is outside WinBoat's shared folder; Windows won't save its build for reuse"
+  # The file carries the Windows password: create it private (no world-readable window).
+  ( umask 077
   {
     printf '[display]\r\nResolution=%s\r\n' "$RESOLUTION"
-    # Where Windows saves its build for reuse (WinBoat shares the home folder as \\host.lan\Data).
-    printf '[build]\r\nId=%s\r\nSaveTo=\\\\host.lan\\Data\\%s\r\n' "$GUEST_BUILD_ID" "$(sed 's|/|\\|g' <<<"${GUEST_BUILT#"$HOME"/}")"
-    # Windows writes these files when Setup.cmd starts and when its part is done.
-    printf '[setup]\r\nStartedFile=%s\\started.txt\r\nDoneFile=%s\\done.txt\r\n' "$(guest_unc)" "$(guest_unc)"
+    # Where Windows saves its build for reuse (through WinBoat's shared folder, \\host.lan\Data).
+    printf '[build]\r\nId=%s\r\nSaveTo=%s\r\n' "$GUEST_BUILD_ID" "$save"
+    # Windows writes these files when Setup.cmd starts, when its part is done, or when it fails.
+    printf '[setup]\r\nStartedFile=%s\\started.txt\r\nDoneFile=%s\\done.txt\r\nFailedFile=%s\\failed.txt\r\n' \
+      "$(guest_unc)" "$(guest_unc)" "$(guest_unc)"
     # WinBoat's Windows account, for automatic sign-in (Looking Glass needs a signed-in session).
-    # Setup.cmd deletes the password line from its copy after using it.
-    printf '[account]\r\nUsername=%s\r\nPassword=%s\r\n' "$(sed -n 1p <<<"$creds")" "$(sed -n 2p <<<"$creds")"
-  } > "$GUEST_STAGE/settings.ini"
-  chmod 600 "$GUEST_STAGE/settings.ini"
+    # Setup.cmd deletes the password line from its copy after using it; install.sh deletes it
+    # from this one when it finishes.
+    if [ "${1:-}" != nopassword ]; then
+      printf '[account]\r\nUsername=%s\r\nPassword=%s\r\n' "$(sed -n 1p <<<"$creds")" "$(sed -n 2p <<<"$creds")"
+    fi
+  } > "$GUEST_STAGE/settings.ini" )
   GUEST_PREBUILT=$prebuilt
+}
+
+scrub_stage_password() {
+  [ -f "$GUEST_STAGE/settings.ini" ] && sed -i '/^Password=/d' "$GUEST_STAGE/settings.ini" || true
 }
 
 recreate() {
   bold "Restarting the WinBoat container ($1)"
   info "Windows gets a normal shutdown first; this can take up to 2 minutes."
   compose up -d --force-recreate
-  local c; c=$(cname)
-  for _ in $(seq 60); do [ "$(docker inspect -f '{{.State.Running}}' "$c" 2>/dev/null)" = true ] && break; sleep 2; done
+  local c st=""; c=$(cname)
+  for _ in $(seq 60); do
+    st=$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)
+    [ "$st" = running ] && break
+    if [ "$st" = exited ] || [ "$st" = dead ]; then docker logs --tail 30 "$c"; die "the container $c stopped while starting (log above)"; fi
+    sleep 2
+  done
+  [ "$st" = running ] || { docker logs --tail 30 "$c" 2>&1 || true; die "the container $c did not start (status: ${st:-missing})"; }
   sleep 5
+  st=$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null || true)
+  [ "$st" = running ] || { docker logs --tail 30 "$c"; die "the container $c stopped right after starting (log above)"; }
   if docker logs "$c" 2>&1 | grep 'KVM_X86_QUIRK_SLOT_ZAP_ALL disabled' >/dev/null; then info "KVM hitch fix: active"; else info "KVM hitch fix: not available on this kernel"; fi
   if docker logs "$c" 2>&1 | grep -iE 'render device .* unavailable|exit 8[78]' >/dev/null; then
     docker logs --tail 20 "$c"; die "the container could not use $RENDER"
   fi
 }
 
-guest_unc() { printf '\\\\host.lan\\Data\\%s' "$(sed 's|/|\\|g' <<<"${GUEST_STAGE#"$HOME"/}")"; }
+guest_unc() { unc_of "$GUEST_STAGE"; }
 
 find_freerdp() {
   # FreeRDP 3 (for /args-from), the way WinBoat finds it: native, else the Flatpak.
@@ -344,6 +400,7 @@ winboat_running() { pgrep -x winboat >/dev/null 2>&1; }
 # ---------------------------------------------------------------- commands
 cmd_install() {
   preflight
+  resolve_share
   detect_gpu
   if [ -z "${RESOLUTION:-}" ]; then
     RESOLUTION=1920x1080
@@ -381,8 +438,9 @@ cmd_install() {
     --vram-mib "$VRAM_MIB" --bootstrap "$([ $rerun = 1 ] && echo N || echo Y)" --nvidia-cdi "$NV_CDI" --nvidia-uuid "$NV_UUID" \
     --shm "$SHM" --spice-port "$SPICE_PORT"
   if [ $rerun = 1 ]; then
+    [ "$RES_GIVEN" = 1 ] && warn "--resolution only takes effect during the Windows part; change it in Windows' display settings instead"
     recreate "new settings"
-    stage_guest
+    stage_guest nopassword
     cmd_finish
     return
   fi
@@ -412,7 +470,16 @@ cmd_install() {
   bold "Waiting for Windows to finish (Ctrl+C to stop waiting; then run './install.sh finish' later)..."
   # A file Windows writes at the end. (Watching the shared memory isn't enough: a Looking
   # Glass display driver left over from an earlier install writes to it at every boot.)
-  while [ ! -f "$GUEST_STAGE/done.txt" ]; do sleep 10; done
+  rm -f "$GUEST_STAGE/failed.txt"
+  while [ ! -f "$GUEST_STAGE/done.txt" ]; do
+    if [ -f "$GUEST_STAGE/failed.txt" ]; then
+      scrub_stage_password
+      warn "Windows reports that its setup failed:"
+      sed 's/^/    /' "$GUEST_STAGE/failed.txt" >&2 || true
+      die "see C:\\ProgramData\\WinBoatHelios\\setup.log in Windows; fix it, run Setup.cmd again, then './install.sh finish'"
+    fi
+    sleep 10
+  done
   info "Windows reports that its part is done."
   sleep 20
   cmd_finish
@@ -422,6 +489,8 @@ cmd_finish() {
   [ -f "$COMPOSE" ] || die "no WinBoat compose file at $COMPOSE"
   local st; st=$("${PATCH[@]}" show --compose "$COMPOSE")
   echo "$st" | grep '"kit": true'  >/dev/null|| die "the kit isn't installed yet; run ./install.sh first"
+  resolve_share soft
+  scrub_stage_password
   if echo "$st" | grep '"bootstrap": "Y"' >/dev/null; then
     "${PATCH[@]}" set-bootstrap --compose "$COMPOSE" --value N
     recreate "final display setup"
@@ -458,6 +527,7 @@ cmd_uninstall() {
   info "  C:\\ProgramData\\Helios\\Uninstall-Helios.ps1   (run as administrator)"
   info "BEFORE this step if you want Windows to go back to its basic display driver."
   confirm "Continue?" || die "cancelled"
+  resolve_share soft
   mkdir -p "$WB/backup"
   cp "$COMPOSE" "$WB/backup/$(date +%Y%m%d-%H%M%S)-before-helios-kit-uninstall-docker-compose.yml"
   local old; old=$("${PATCH[@]}" remove --compose "$COMPOSE" --shm "$SHM")
@@ -479,7 +549,7 @@ cmd_bundle() {
   command -v zstd >/dev/null || die "zstd is required"
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "the host image $IMAGE isn't built; run ./install.sh first"
   [ "$(cat "$APPDIR/looking-glass/VERSION" 2>/dev/null)" = "$LG_REF" ] || die "the Looking Glass viewer for $LG_REF isn't built; run ./install.sh first"
-  [ "$(tr -d '\r\n' < "$GUEST_BUILT/BUILD_ID" 2>/dev/null)" = "$GUEST_BUILD_ID" ] ||
+  [ "$(tr -d '\r\n' 2>/dev/null < "$GUEST_BUILT/BUILD_ID")" = "$GUEST_BUILD_ID" ] ||
     die "no Windows build for this kit version in $GUEST_BUILT (Windows saves it there after building in Setup.cmd)"
   local ver; ver=$(git -C "$KIT" describe --always --dirty)
   local out; out=$(realpath -m "${BUNDLE_DIR:-$KIT/dist}")
@@ -488,6 +558,9 @@ cmd_bundle() {
   case "$d/" in "$KIT"/*) [[ "$d/" == "$KIT/dist/"* ]] || die "put the bundle in dist/ or outside the checkout" ;; esac
   bold "Packing $name"
   [[ "$ver" == *-dirty ]] && warn "the checkout has uncommitted changes; the bundle includes them"
+  local untracked; untracked=$(git -C "$KIT" ls-files --others --exclude-standard)
+  [ -z "$untracked" ] || die "these files aren't tracked by git and would be left out of the bundle (git add or remove them):
+$untracked"
   rm -rf "$d" "$out/$name.tar"; mkdir -p "$d"
   (cd "$KIT" && git ls-files -z | tar --null -T - -cf -) | tar -x -C "$d"
   echo "$ver" > "$d/VERSION"
@@ -505,14 +578,16 @@ cmd_bundle() {
   info "Unpacked anywhere, its ./install.sh uses these builds instead of building."
 }
 
-CMD=install RESOLUTION="" GUEST_PREBUILT=""
+CMD=install RESOLUTION="" GUEST_PREBUILT="" RES_GIVEN=0
+need_val() { [ $# -ge 2 ] && [ -n "$2" ] && [[ "$2" != -* ]] || die "$1 needs a value (see --help)"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     install|finish|status|uninstall) CMD=$1 ;;
-    bundle) CMD=bundle; BUNDLE_DIR=${2:-}; [ $# -ge 2 ] && shift ;;
-    --render-node) RENDER=$2; shift ;;
-    --vram-gb) VRAM_MIB=$(( $2 * 1024 )); shift ;;
-    --resolution) RESOLUTION=$2; shift ;;
+    bundle) CMD=bundle; if [ $# -ge 2 ] && [[ "$2" != -* ]]; then BUNDLE_DIR=$2; shift; fi ;;
+    --render-node) need_val "$@"; RENDER=$2; shift ;;
+    --vram-gb) need_val "$@"; [[ "$2" =~ ^[1-9][0-9]?$ ]] || die "--vram-gb takes a whole number of GB (1-99)"
+      VRAM_MIB=$(( $2 * 1024 )); shift ;;
+    --resolution) need_val "$@"; RESOLUTION=$2; RES_GIVEN=1; shift ;;
     --yes|-y) YES=1 ;;
     -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1 (see --help)" ;;

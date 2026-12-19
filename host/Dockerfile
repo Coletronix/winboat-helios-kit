@@ -87,9 +87,13 @@ FROM ${BASE}
 RUN apt-get update && apt-get install --no-install-recommends -y libspice-server1 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /out/opt/helios/ /opt/helios/
-LABEL io.helios.qemu.commit="6577af923eac07522b4a6879854f1469c48c5801" \
-      io.helios.virglrenderer.commit="34ef8546174c9a5b8c308239c6725422aa3879c5" \
-      io.helios.venus-protocol.commit="fe08e82c3819e8ee3c547b1ea810fde61f46fa78" \
+ARG QEMU_REF
+ARG VIRGL_REF
+ARG PROTOCOL_REF
+LABEL io.helios.qemu.commit="${QEMU_REF}" \
+      io.helios.virglrenderer.commit="${VIRGL_REF}" \
+      io.helios.venus-protocol.commit="${PROTOCOL_REF}" \
+      io.helios.qemu.vhost-skip-gpu-hostmem="1" \
       io.helios.qemu.spice="1" io.helios.virgl.worker="process" \
       io.helios.qemu.rcu-expedite="1" \
       io.helios.qemu.kvm-slot-zap-all="off" \

@@ -34,10 +34,22 @@ function Get-HeliosStatus {
     }
     return $null
 }
+function Write-LinuxFile([string]$setting, [string]$value) {
+    # Leaves a file in the shared folder for install.sh. Right after a restart the network
+    # share may not be reachable yet, so retry for about a minute.
+    $path = Get-Setting $setting
+    if (-not $path) { return }
+    for ($i = 1; $i -le 12; $i++) {
+        try { Set-Content -LiteralPath $path -Value $value -ErrorAction Stop; return }
+        catch { if ($i -eq 12) { Log "Could not write ${path}: $($_.Exception.Message)" } else { Start-Sleep -Seconds 5 } }
+    }
+}
 function Notify([string]$m) {
-    # Leave a note on the desktop for the user (the startup task has no window).
+    # A setup failure: leave a note on the desktop for the user (the startup task has no
+    # window), and tell install.sh, which otherwise waits forever.
     Set-Content -LiteralPath (Join-Path $env:PUBLIC 'Desktop\WinBoat Helios setup.txt') -Value $m
     Log $m
+    Write-LinuxFile 'FailedFile' $m
 }
 function Restart-Soon([string]$why) {
     $countFile = Join-Path $Root 'restarts.txt'
@@ -56,9 +68,17 @@ function Get-Setting([string]$name) {
     $ini = Join-Path $Kit 'settings.ini'
     if (-not (Test-Path -LiteralPath $ini)) { return $null }
     foreach ($line in Get-Content -LiteralPath $ini) {
-        if ($line -match "^\s*$name\s*=(.*)$") { return $Matches[1].Trim() }
+        # A password may start or end with spaces: keep it exactly as install.sh wrote it.
+        if ($line -match "^\s*$name\s*=(.*)$") { if ($name -eq 'Password') { return $Matches[1] } else { return $Matches[1].Trim() } }
     }
     return $null
+}
+
+function Remove-StagedPassword {
+    $ini = Join-Path $Kit 'settings.ini'
+    if (Test-Path -LiteralPath $ini) {
+        (Get-Content -LiteralPath $ini) | Where-Object { $_ -notmatch '^\s*Password\s*=' } | Set-Content -LiteralPath $ini
+    }
 }
 
 function Set-AutoLogon {
@@ -74,10 +94,7 @@ function Set-AutoLogon {
         Remove-ItemProperty $k AutoLogonCount -ErrorAction SilentlyContinue
         Log "Automatic sign-in set for $user"
     }
-    $ini = Join-Path $Kit 'settings.ini'
-    if (Test-Path -LiteralPath $ini) {
-        (Get-Content -LiteralPath $ini) | Where-Object { $_ -notmatch '^\s*Password\s*=' } | Set-Content -LiteralPath $ini
-    }
+    Remove-StagedPassword
 }
 
 function Get-Resolution {
@@ -99,8 +116,10 @@ function Invoke-Logged([string]$Exe, [string[]]$Arguments) {
     # Runs a long command, showing its output and appending it to build.log.
     $writer = New-Object IO.StreamWriter($BuildLog, $true)
     $writer.AutoFlush = $true
+    if (-not (Test-Path -LiteralPath $Exe)) { throw "$Exe is missing" }
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = 1
     try {
         & $Exe @Arguments 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); Write-Host $line }
         $code = $LASTEXITCODE
@@ -220,7 +239,7 @@ function Install-LookingGlass {
         Start-Sleep -Seconds 3
     }
     if (-not $dev) {
-        Log 'Error: the Looking Glass display driver did not install; Looking Glass will show no picture.'
+        throw 'the Looking Glass display driver did not install (no Root\LGIdd device), so Looking Glass would show no picture. Run Setup.cmd again.'
     }
 
     # The Looking Glass helper needs a signed-in console session; WinBoat sets up autologon.
@@ -250,12 +269,12 @@ function Install-LookingGlass {
 function Finish-Setup {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Set-Content -LiteralPath (Join-Path $Root 'done.txt') -Value (Get-Date -Format o)
+    Remove-Item -LiteralPath (Join-Path $Root 'restarts.txt') -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath (Join-Path $env:PUBLIC 'Desktop\WinBoat Helios setup.txt') -ErrorAction SilentlyContinue
+    $id = Get-Setting 'Id'
+    if ($id) { Set-Content -LiteralPath (Join-Path $Root 'installed-build-id.txt') -Value $id }
     # Tell the Linux side (install.sh waits for this file).
-    $done = Get-Setting 'DoneFile'
-    if ($done) {
-        try { Set-Content -LiteralPath $done -Value (Get-Date -Format o) } catch { Log "Could not write ${done}: $($_.Exception.Message)" }
-    }
+    Write-LinuxFile 'DoneFile' (Get-Date -Format o)
     Log 'All done. Back on Linux, the installer finishes by itself (or run ./install.sh finish).'
 }
 
@@ -322,7 +341,15 @@ if (-not $src.Equals($Kit, [StringComparison]::OrdinalIgnoreCase)) {
     New-Item -ItemType Directory -Force $Kit | Out-Null
     Copy-Item -Path (Join-Path $src '*') -Destination $Kit -Recurse -Force
 }
-if ($BuildOnly) { Build-FromSource; exit 0 }
+if ($BuildOnly) { Remove-StagedPassword; Build-FromSource; exit 0 }
+# A new run starts with a fresh restart budget.
+Remove-Item -LiteralPath (Join-Path $Root 'restarts.txt') -ErrorAction SilentlyContinue
+trap {
+    # Tell install.sh (waiting on Linux) instead of leaving it waiting forever.
+    Remove-StagedPassword
+    Write-LinuxFile 'FailedFile' ("WinBoat Helios setup error: " + $_.Exception.Message)
+    break
+}
 # Tell the Linux side that setup started (install.sh opens this window over Remote Desktop).
 $started = Get-Setting 'StartedFile'
 if ($started) {
@@ -339,6 +366,14 @@ Set-AutoLogon
 $st = Get-HeliosStatus
 if ($st -and $st.status -eq 'finished') {
     Log 'Helios is already installed; installing Looking Glass.'
+    $was = Join-Path $Root 'installed-build-id.txt'
+    $id = Get-Setting 'Id'
+    if ($id -and (Test-Path -LiteralPath $was)) {
+        $old = (Get-Content -LiteralPath $was -Raw).Trim()
+        if ($old -ne $id) {
+            Log "Note: the installed Helios driver is from build $old, not $id. To update it, run $(Join-Path $Prebuilt 'HeliosSetup.exe') yourself."
+        }
+    }
     Install-LookingGlass
     Finish-Setup
     exit 0
