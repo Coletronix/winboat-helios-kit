@@ -1,8 +1,21 @@
 diff --git a/umd/bridge/dxvk_bridge.cpp b/umd/bridge/dxvk_bridge.cpp
-index 2ca4965..f7fc9e6 100644
+index 2ca4965..c7ab6df 100644
 --- a/umd/bridge/dxvk_bridge.cpp
 +++ b/umd/bridge/dxvk_bridge.cpp
-@@ -1084,12 +1084,13 @@ bool HeliosDxvkDevice::rotate_resource_backings(
+@@ -204,11 +204,8 @@ namespace helios_bridge {
+   // itself on this point.
+   const char* umd_log_file() {
+     static const std::string path = [] {
+-      CreateDirectoryA("C:\\ProgramData\\Helios", nullptr);
+       char buf[MAX_PATH] = {};
+-      _snprintf_s(buf, sizeof(buf), _TRUNCATE,
+-                  "C:\\ProgramData\\Helios\\umd-%lu.log",
+-                  (unsigned long)GetCurrentProcessId());
++      helios_log_path(buf, sizeof(buf), "umd", ".log");
+       return std::string(buf);
+     }();
+     return path.c_str();
+@@ -1084,12 +1081,13 @@ bool HeliosDxvkDevice::rotate_resource_backings(
  
        // Drain-cost telemetry (measure-first, PSC WS2): same key and format as
        // the old whole-device drain so before/after numbers compare directly.
@@ -18,7 +31,7 @@ index 2ca4965..f7fc9e6 100644
            char msg[128];
            std::snprintf(msg, sizeof(msg),
                          "rotate-perf: n=%u drain_avg_us=%llu drain_max_us=%llu",
-@@ -1511,7 +1512,8 @@ std::int32_t HeliosDxvkDevice::present_frame_gate(std::uint32_t timeout_us,
+@@ -1511,7 +1509,8 @@ std::int32_t HeliosDxvkDevice::present_frame_gate(std::uint32_t timeout_us,
      if (!completed)
        s_gateTimeouts.fetch_add(1, std::memory_order_relaxed);
      static PeriodicStat s_gateStat(128u);
@@ -368,11 +381,57 @@ index 686dca9..46d9ac4 100644
      release_com(h_srv);
  }
  
+diff --git a/umd12/bridge/vkd3d_bridge.cpp b/umd12/bridge/vkd3d_bridge.cpp
+index c0a2998..09f1a36 100644
+--- a/umd12/bridge/vkd3d_bridge.cpp
++++ b/umd12/bridge/vkd3d_bridge.cpp
+@@ -48,6 +48,7 @@
+ #include "bridge_common.h"
+ #include "bridge_guard.h"
+ #include "bridge_icd_anchor.h"
++#include "bridge_util.h"
+ 
+ #include <atomic>
+ #include <cstdio>
+@@ -227,10 +228,7 @@ static const char* umd_log_file() {
+   struct LogPath { char buf[MAX_PATH]; };
+   static const LogPath path = [] {
+     LogPath p{};
+-    CreateDirectoryA("C:\\ProgramData\\Helios", nullptr);
+-    _snprintf_s(p.buf, sizeof(p.buf), _TRUNCATE,
+-                "C:\\ProgramData\\Helios\\umd12-%lu.log",
+-                (unsigned long)GetCurrentProcessId());
++    helios_bridge::helios_log_path(p.buf, sizeof(p.buf), "umd12", ".log");
+     return p;
+   }();
+   return path.buf;
+@@ -720,10 +718,7 @@ std::unique_ptr<HeliosVkd3dDevice> helios_vkd3d_bridge_create_device(
+     if (existing && existing[0]) {
+       _snprintf_s(chosen, sizeof(chosen), _TRUNCATE, "%s", existing);
+     } else {
+-      CreateDirectoryA("C:\\ProgramData\\Helios", nullptr);
+-      _snprintf_s(chosen, sizeof(chosen), _TRUNCATE,
+-                  "C:\\ProgramData\\Helios\\umd12-%lu-vkd3d.log",
+-                  (unsigned long)GetCurrentProcessId());
++      helios_bridge::helios_log_path(chosen, sizeof(chosen), "umd12", "-vkd3d.log");
+       _putenv_s("VKD3D_LOG_FILE", chosen);
+     }
+ 
 diff --git a/umd_common/bridge/bridge_util.h b/umd_common/bridge/bridge_util.h
-index b7c7244..1701e7e 100644
+index b7c7244..ce8230f 100644
 --- a/umd_common/bridge/bridge_util.h
 +++ b/umd_common/bridge/bridge_util.h
-@@ -43,6 +43,20 @@ public:
+@@ -14,7 +14,9 @@
+ #include <windows.h>
+ 
+ #include <atomic>
++#include <cstddef>
+ #include <cstdint>
++#include <cstdio>
+ #include <optional>
+ 
+ namespace helios_bridge {
+@@ -43,6 +45,20 @@ public:
    // and `(n & 127u) == 0`, and keeping the mask form keeps that cadence exact.
    explicit constexpr PeriodicStat(std::uint32_t period) : mask_(period - 1u) {}
  
@@ -393,30 +452,103 @@ index b7c7244..1701e7e 100644
    // Record one measurement. Returns the sample to log when this call lands on
    // the period boundary, resetting the running max exactly as both sites did.
    std::optional<Sample> record(std::uint64_t us) {
-@@ -67,6 +81,7 @@ private:
+@@ -67,8 +83,35 @@ private:
    std::atomic<std::uint64_t> total_us_{0};
    std::atomic<std::uint64_t> max_us_{0};
    std::atomic<std::uint32_t> count_{0};
 +  std::atomic<std::uint32_t> lines_{0};
  };
  
++// Per-process log path: C:\ProgramData\Helios\<base>-<pid><suffix>, unless that file
++// exists and this process cannot append to it. PIDs are reused, and a stale file
++// created by another account (an elevated tool, say) is read-only to everyone else
++// -- dwm then logged nothing at all. The fallback adds the process start time,
++// <base>-<pid>-<16 hex digits><suffix>. ⚠ umd_common/src/log.rs (`umd_log_path`)
++// makes the SAME choice with the same names: the Rust and C++ halves of one driver
++// must write to one file. No allocation (callers may run inside a bad_alloc arm).
++inline void helios_log_path(char* out, std::size_t out_size, const char* base, const char* suffix) {
++  CreateDirectoryA("C:\\ProgramData\\Helios", nullptr);
++  const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
++  _snprintf_s(out, out_size, _TRUNCATE, "C:\\ProgramData\\Helios\\%s-%lu%s", base, pid, suffix);
++  HANDLE h = CreateFileA(out, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++  if (h != INVALID_HANDLE_VALUE) {
++    CloseHandle(h);
++    return;
++  }
++  if (GetLastError() != ERROR_ACCESS_DENIED)
++    return;
++  FILETIME created{}, exited{}, kernel{}, user{};
++  GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
++  const unsigned long long start =
++      (static_cast<unsigned long long>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
++  _snprintf_s(out, out_size, _TRUNCATE, "C:\\ProgramData\\Helios\\%s-%lu-%016llx%s", base, pid, start, suffix);
++}
++
  // Microseconds between two QueryPerformanceCounter reads. Both telemetry
+ // sites spelled this division out.
+ inline std::uint64_t qpc_elapsed_us(const LARGE_INTEGER& freq,
 diff --git a/umd_common/src/log.rs b/umd_common/src/log.rs
-index 7509f85..8844e89 100644
+index 7509f85..c9c4a8d 100644
 --- a/umd_common/src/log.rs
 +++ b/umd_common/src/log.rs
-@@ -121,6 +121,7 @@ pub fn umd_log_path() -> &'static std::path::Path {
+@@ -121,14 +121,107 @@ pub fn umd_log_path() -> &'static std::path::Path {
          let dir = std::path::Path::new(r"C:\ProgramData\Helios");
          // Best effort: ignore AlreadyExists / permission errors.
          let _ = std::fs::create_dir_all(dir);
+-        dir.join(format!(
+-            "{}-{}.log",
+-            BASENAME.get().copied().unwrap_or("umd"),
+-            std::process::id()
+-        ))
 +        prune_old_logs(dir);
-         dir.join(format!(
-             "{}-{}.log",
-             BASENAME.get().copied().unwrap_or("umd"),
-@@ -129,6 +130,52 @@ pub fn umd_log_path() -> &'static std::path::Path {
++        let base = BASENAME.get().copied().unwrap_or("umd");
++        let pid = std::process::id();
++        let primary = dir.join(format!("{base}-{pid}.log"));
++        // PIDs are reused, and a stale file left by another account (an elevated
++        // tool, say) is read-only to everyone else: dwm then logged nothing at all.
++        // ⚠ `helios_log_path` in umd_common/bridge/bridge_util.h makes the SAME
++        // choice with the same names, so the C++ bridge lines land in this file.
++        match std::fs::OpenOptions::new().create(true).append(true).open(&primary) {
++            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
++                dir.join(format!("{base}-{pid}-{:016x}.log", process_start_filetime()))
++            }
++            _ => primary,
++        }
      })
  }
  
++/// This process's creation time as a raw FILETIME (100 ns since 1601), the
++/// disambiguator in a fallback log name. Stable for the process's lifetime.
++fn process_start_filetime() -> u64 {
++    #[repr(C)]
++    #[derive(Default)]
++    struct FileTime {
++        low: u32,
++        high: u32,
++    }
++    #[link(name = "kernel32")]
++    unsafe extern "system" {
++        fn GetCurrentProcess() -> *mut c_void;
++        fn GetProcessTimes(
++            process: *mut c_void,
++            creation: *mut FileTime,
++            exit: *mut FileTime,
++            kernel: *mut FileTime,
++            user: *mut FileTime,
++        ) -> i32;
++    }
++    let (mut c, mut e, mut k, mut u) = (
++        FileTime::default(),
++        FileTime::default(),
++        FileTime::default(),
++        FileTime::default(),
++    );
++    // SAFETY: the pseudo-handle is always valid; all four out-pointers are live locals.
++    unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) };
++    (u64::from(c.high) << 32) | u64::from(c.low)
++}
++
 +/// Delete per-process UMD logs nobody has written to for a week.
 +///
 +/// Every process that opens a D3D11/D3D12 device leaves a `umd-<pid>.log`,
@@ -437,17 +569,24 @@ index 7509f85..8844e89 100644
 +    for entry in entries.flatten() {
 +        let name = entry.file_name();
 +        let Some(name) = name.to_str() else { continue };
-+        // umd-<pid>.log, umd12-<pid>.log, umd12-<pid>-vkd3d.log, and the
-+        // `.old` files roll_if_large leaves behind.
++        // umd-<pid>[-<start>].log, umd12-<pid>[-<start>].log,
++        // umd12-<pid>[-<start>]-vkd3d.log, and the `.old` files roll_if_large
++        // leaves behind.
 +        let Some(rest) = name.strip_prefix("umd") else { continue };
 +        let rest = rest.strip_prefix("12").unwrap_or(rest);
 +        let Some(rest) = rest.strip_prefix('-') else { continue };
 +        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
++        // Optional `-<16 hex digits>`: the fallback name umd_log_path uses when a
++        // stale same-pid file is not writable.
++        let mut tail = &rest[digits..];
++        if tail.len() > 17
++            && tail.starts_with('-')
++            && tail.as_bytes()[1..17].iter().all(u8::is_ascii_hexdigit)
++        {
++            tail = &tail[17..];
++        }
 +        if digits == 0
-+            || !matches!(
-+                &rest[digits..],
-+                ".log" | "-vkd3d.log" | ".log.old" | "-vkd3d.log.old"
-+            )
++            || !matches!(tail, ".log" | "-vkd3d.log" | ".log.old" | "-vkd3d.log.old")
 +        {
 +            continue;
 +        }
@@ -466,7 +605,7 @@ index 7509f85..8844e89 100644
  /// The unconditional log writer.
  ///
  /// DO NOT CALL DIRECTLY — it is `#[deprecated]` purely as an internal marker so
-@@ -156,6 +203,56 @@ pub fn log_line(message: &str) {
+@@ -156,6 +249,56 @@ pub fn log_line(message: &str) {
                  message
              );
          }
