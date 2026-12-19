@@ -103,6 +103,8 @@ Invoke-Script (Join-Path $Helios 'ci\windows\local\Get-PinnedSources.ps1') @('-H
 # and Mesa unmapping adopted (exportable) memory on free - without it every
 # D3D12 upload buffer leaked a KMD mapping-table slot until the 8192 cap.
 Add-Patch $Helios (Join-Path $PSScriptRoot 'patches\helios-umd.diff')
+# Kernel driver: shorter lock holds and waits on the display/flip paths (desktop hitches).
+Add-Patch $Helios (Join-Path $PSScriptRoot 'patches\helios-kmd.diff')
 Add-Patch $dxvk (Join-Path $PSScriptRoot 'patches\dxvk-helios.diff')
 Add-Patch $Mesa (Join-Path $PSScriptRoot 'patches\mesa-helios.diff')
 

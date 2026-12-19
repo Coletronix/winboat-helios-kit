@@ -1,0 +1,1622 @@
+diff --git a/kmd_logic/src/lib.rs b/kmd_logic/src/lib.rs
+index 1977a3f..578890e 100644
+--- a/kmd_logic/src/lib.rs
++++ b/kmd_logic/src/lib.rs
+@@ -22,6 +22,7 @@ pub mod edid;
+ pub mod external_memory;
+ pub mod producer_completion;
+ pub mod execution_completion;
++pub mod window_alloc;
+ 
+ /// Fixed-phase scheduling for the synthetic 60 Hz CRTC heartbeat.
+ ///
+diff --git a/kmd_logic/src/window_alloc.rs b/kmd_logic/src/window_alloc.rs
+new file mode 100644
+index 0000000..09a869b
+--- /dev/null
++++ b/kmd_logic/src/window_alloc.rs
+@@ -0,0 +1,413 @@
++//! Offset allocator for the host-visible BAR window (the KMD-owned part above
++//! the VidMm reserve), plus the deferred-free quarantine that keeps a range
++//! from being reissued while a user view of the old blob still exists.
++//!
++//! Lives here rather than in `kmd_render` so it has a host test oracle. The
++//! KMD wraps it (`virtio/gpu/mod.rs`'s `WindowAllocator`) and turns the
++//! outcomes below into its counters; nothing in here touches an atomic.
++//!
++//! # Free list invariant
++//!
++//! Free ranges are pairwise disjoint and pairwise **non-adjacent**, and none
++//! ends at `next_offset` (that space is returned to the bump region instead).
++//! The old free path merged a freed range into at most ONE neighbour and never
++//! re-checked the high-water mark after merging, so a range freed between two
++//! free neighbours left two adjacent entries that were never joined again. The
++//! list then filled to its 1024-entry cap and every later free was dropped,
++//! leaking that offset space for the rest of the boot.
++//!
++//! With the invariant, every free range is immediately followed by allocated
++//! space, so the list never holds more entries than there are live
++//! allocations. [`WindowAllocator::new`] sizes it from that bound, which makes
++//! [`FreeOutcome::Dropped`] unreachable unless the caller exceeds the
++//! allocation count it declared.
++//!
++//! # Deferred frees
++//!
++//! `DestroyAllocation` of an adopted (shared) blob unmaps the host side and used
++//! to return the window range immediately. A process that had mapped the blob
++//! with `MAP_BLOB` still had a user VA over those BAR pages until it sent
++//! `RELEASE_BLOB` or its device was destroyed, so the next blob placed in the
++//! range was readable and writable through that stale view: another
++//! resource's contents, possibly another process's. [`WindowAllocator::defer`]
++//! parks the range under its resource id; the KMD releases it with
++//! [`WindowAllocator::release_deferred`] once no mapping of that id remains.
++
++extern crate alloc;
++
++use alloc::vec::Vec;
++
++/// A span of window offset space.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct WindowRange {
++    pub offset: u64,
++    pub len: u64,
++}
++
++impl WindowRange {
++    fn end(&self) -> u64 {
++        self.offset + self.len
++    }
++}
++
++/// Result of [`WindowAllocator::free`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum FreeOutcome {
++    /// Returned to the free list or the bump region.
++    Freed,
++    /// Zero length, or below the VidMm reserve (VidMm owns those offsets).
++    Ignored,
++    /// Overlaps space that is already free: a double free. Nothing changed.
++    Overlap,
++    /// The free list was full, so the range is lost until reboot. Unreachable
++    /// while live allocations stay within the bound given to `new`.
++    Dropped,
++}
++
++/// Result of [`WindowAllocator::defer`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum DeferOutcome {
++    Deferred,
++    /// Zero length or below the reserve: nothing to hold back.
++    Ignored,
++    /// The quarantine is full. The range is deliberately LEAKED rather than
++    /// freed: losing offset space is recoverable at reboot, aliasing a live
++    /// user view is not.
++    Leaked,
++}
++
++#[derive(Clone, Copy)]
++struct Deferred {
++    resource_id: u32,
++    range: WindowRange,
++}
++
++pub struct WindowAllocator {
++    /// Total bytes of the host-visible window (0 if the device exposes none).
++    pub window_len: u64,
++    /// First `reserve` bytes belong to VidMm; never issued or reclaimed here.
++    pub reserve: u64,
++    /// Bump high-water.
++    pub next_offset: u64,
++    free_ranges: Vec<WindowRange>,
++    free_cap: usize,
++    deferred: Vec<Deferred>,
++    deferred_cap: usize,
++}
++
++impl WindowAllocator {
++    /// Allocates both lists up front; nothing after this allocates, so `alloc`,
++    /// `free`, `defer` and `release_deferred` are safe under a spinlock.
++    ///
++    /// `max_live` is the most allocations that can be outstanding at once (the
++    /// KMD passes its blob-table size). The free list is sized `max_live +
++    /// max_deferred + 1`: deferred ranges still occupy space, so they count as
++    /// live for the invariant's bound.
++    pub fn new(window_len: u64, max_live: usize, max_deferred: usize) -> Self {
++        let free_cap = max_live + max_deferred + 1;
++        Self {
++            window_len,
++            reserve: 0,
++            next_offset: 0,
++            free_ranges: Vec::with_capacity(free_cap),
++            free_cap,
++            deferred: Vec::with_capacity(max_deferred),
++            deferred_cap: max_deferred,
++        }
++    }
++
++    /// True while nothing has been issued, freed or deferred.
++    pub fn is_pristine(&self) -> bool {
++        self.next_offset == self.reserve && self.free_ranges.is_empty() && self.deferred.is_empty()
++    }
++
++    /// Install the VidMm reserve. Only legal while pristine; returns whether
++    /// it was installed.
++    pub fn set_reserve(&mut self, len: u64) -> bool {
++        if !self.is_pristine() {
++            return false;
++        }
++        self.reserve = len;
++        self.next_offset = len;
++        true
++    }
++
++    /// Bytes issued and not yet returned (deferred ranges count as issued).
++    /// Includes the reserve, as the old accounting did.
++    pub fn used(&self) -> u64 {
++        let free: u64 = self.free_ranges.iter().map(|r| r.len).sum();
++        self.next_offset.saturating_sub(free)
++    }
++
++    /// Number of free-list entries (diagnostics, tests).
++    pub fn free_range_count(&self) -> usize {
++        self.free_ranges.len()
++    }
++
++    /// Number of deferred ranges (diagnostics, tests).
++    pub fn deferred_count(&self) -> usize {
++        self.deferred.len()
++    }
++
++    /// First fit from the free list, else bump. `None` = window exhausted.
++    pub fn alloc(&mut self, len: u64) -> Option<u64> {
++        if len == 0 {
++            return None;
++        }
++        if let Some(idx) = self.free_ranges.iter().position(|r| r.len >= len) {
++            let r = &mut self.free_ranges[idx];
++            let offset = r.offset;
++            if r.len == len {
++                self.free_ranges.swap_remove(idx);
++            } else {
++                // The remainder keeps its upper neighbour (allocated space) and
++                // gains the new allocation as its lower one: still non-adjacent.
++                r.offset += len;
++                r.len -= len;
++            }
++            return Some(offset);
++        }
++        let end = self.next_offset.checked_add(len).filter(|&e| e <= self.window_len)?;
++        let offset = self.next_offset;
++        self.next_offset = end;
++        Some(offset)
++    }
++
++    /// Return a range, merging it with BOTH free neighbours and folding the
++    /// result into the bump region if it reaches `next_offset`.
++    pub fn free(&mut self, offset: u64, len: u64) -> FreeOutcome {
++        if len == 0 || offset < self.reserve {
++            return FreeOutcome::Ignored;
++        }
++        let Some(end) = offset.checked_add(len) else {
++            return FreeOutcome::Overlap;
++        };
++        if end > self.next_offset {
++            // Never issued (or already folded into the bump region).
++            return FreeOutcome::Overlap;
++        }
++        let mut left = None;
++        let mut right = None;
++        for (i, r) in self.free_ranges.iter().enumerate() {
++            if r.offset < end && offset < r.end() {
++                return FreeOutcome::Overlap;
++            }
++            if r.end() == offset {
++                left = Some(i);
++            } else if r.offset == end {
++                right = Some(i);
++            }
++        }
++        let mut start = offset;
++        let mut stop = end;
++        // Remove the higher index first so the lower one stays valid across
++        // swap_remove.
++        let (first, second) = match (left, right) {
++            (Some(l), Some(r)) if l > r => (Some(l), Some(r)),
++            (l, r) => (r, l),
++        };
++        for idx in [first, second].into_iter().flatten() {
++            let r = self.free_ranges.swap_remove(idx);
++            start = start.min(r.offset);
++            stop = stop.max(r.end());
++        }
++        if stop == self.next_offset {
++            // No free range can end at `start`: the left neighbour, if any, was
++            // just merged, and ranges are non-adjacent.
++            self.next_offset = start;
++            return FreeOutcome::Freed;
++        }
++        if self.free_ranges.len() >= self.free_cap {
++            // Only reachable with no neighbour merged (a merge frees a slot),
++            // so exactly the caller's range is lost; the caller counts it.
++            return FreeOutcome::Dropped;
++        }
++        self.free_ranges.push(WindowRange {
++            offset: start,
++            len: stop - start,
++        });
++        FreeOutcome::Freed
++    }
++
++    /// Hold `[offset, offset + len)` back until [`Self::release_deferred`] is
++    /// called for `resource_id`.
++    pub fn defer(&mut self, resource_id: u32, offset: u64, len: u64) -> DeferOutcome {
++        if len == 0 || offset < self.reserve {
++            return DeferOutcome::Ignored;
++        }
++        if self.deferred.len() >= self.deferred_cap {
++            return DeferOutcome::Leaked;
++        }
++        self.deferred.push(Deferred {
++            resource_id,
++            range: WindowRange { offset, len },
++        });
++        DeferOutcome::Deferred
++    }
++
++    /// Whether anything is deferred under `resource_id` (cheap: the quarantine
++    /// is almost always empty).
++    pub fn has_deferred(&self, resource_id: u32) -> bool {
++        self.deferred.iter().any(|d| d.resource_id == resource_id)
++    }
++
++    /// Free every range deferred under `resource_id`. Idempotent: returns how
++    /// many were released, and any `Dropped`/`Overlap` outcome among them
++    /// through `on_bad` so the caller can count it.
++    pub fn release_deferred(
++        &mut self,
++        resource_id: u32,
++        mut on_bad: impl FnMut(FreeOutcome),
++    ) -> usize {
++        let mut released = 0;
++        let mut i = 0;
++        while i < self.deferred.len() {
++            if self.deferred[i].resource_id == resource_id {
++                let d = self.deferred.swap_remove(i);
++                match self.free(d.range.offset, d.range.len) {
++                    FreeOutcome::Freed | FreeOutcome::Ignored => {}
++                    bad => on_bad(bad),
++                }
++                released += 1;
++            } else {
++                i += 1;
++            }
++        }
++        released
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const PAGE: u64 = 4096;
++
++    fn check_invariant(w: &WindowAllocator) {
++        let mut r: Vec<WindowRange> = w.free_ranges.clone();
++        r.sort_by_key(|x| x.offset);
++        for pair in r.windows(2) {
++            assert!(pair[0].end() < pair[1].offset, "adjacent or overlapping: {pair:?}");
++        }
++        for x in &r {
++            assert!(x.offset >= w.reserve);
++            assert!(x.end() < w.next_offset, "free range touches high-water: {x:?}");
++        }
++    }
++
++    #[test]
++    fn bridging_free_merges_both_neighbours() {
++        let mut w = WindowAllocator::new(1 << 30, 16, 4);
++        let a = w.alloc(PAGE).unwrap();
++        let b = w.alloc(PAGE).unwrap();
++        let c = w.alloc(PAGE).unwrap();
++        let _d = w.alloc(PAGE).unwrap();
++        assert_eq!(w.free(a, PAGE), FreeOutcome::Freed);
++        assert_eq!(w.free(c, PAGE), FreeOutcome::Freed);
++        assert_eq!(w.free_range_count(), 2);
++        // The old code merged b into one side only and kept two adjacent entries.
++        assert_eq!(w.free(b, PAGE), FreeOutcome::Freed);
++        assert_eq!(w.free_range_count(), 1);
++        assert_eq!(w.alloc(3 * PAGE), Some(a));
++        check_invariant(&w);
++    }
++
++    #[test]
++    fn merge_into_high_water_folds_everything_below() {
++        let mut w = WindowAllocator::new(1 << 30, 16, 4);
++        let a = w.alloc(PAGE).unwrap();
++        let b = w.alloc(PAGE).unwrap();
++        let c = w.alloc(PAGE).unwrap();
++        w.free(a, PAGE);
++        w.free(c, PAGE); // folds into bump
++        w.free(b, PAGE); // merges with a AND reaches the high-water mark
++        assert_eq!(w.free_range_count(), 0);
++        assert_eq!(w.next_offset, 0);
++    }
++
++    #[test]
++    fn reserve_offsets_are_never_touched() {
++        let mut w = WindowAllocator::new(1 << 30, 16, 4);
++        assert!(w.set_reserve(1 << 20));
++        assert_eq!(w.alloc(PAGE), Some(1 << 20));
++        assert_eq!(w.free(0, PAGE), FreeOutcome::Ignored);
++        assert!(!w.set_reserve(2 << 20));
++    }
++
++    #[test]
++    fn double_free_is_refused() {
++        let mut w = WindowAllocator::new(1 << 30, 16, 4);
++        let a = w.alloc(PAGE).unwrap();
++        let _b = w.alloc(PAGE).unwrap();
++        assert_eq!(w.free(a, PAGE), FreeOutcome::Freed);
++        assert_eq!(w.free(a, PAGE), FreeOutcome::Overlap);
++        assert_eq!(w.free(1 << 29, PAGE), FreeOutcome::Overlap);
++    }
++
++    #[test]
++    fn deferred_range_is_not_reissued_until_released() {
++        let mut w = WindowAllocator::new(1 << 30, 16, 4);
++        let a = w.alloc(PAGE).unwrap();
++        let _b = w.alloc(PAGE).unwrap();
++        assert_eq!(w.defer(7, a, PAGE), DeferOutcome::Deferred);
++        assert!(w.has_deferred(7) && !w.has_deferred(8));
++        assert_ne!(w.alloc(PAGE), Some(a), "deferred range was handed out");
++        assert_eq!(w.release_deferred(8, |_| panic!()), 0);
++        assert_eq!(w.release_deferred(7, |o| panic!("{o:?}")), 1);
++        assert_eq!(w.release_deferred(7, |_| panic!()), 0, "not idempotent");
++        assert_eq!(w.alloc(PAGE), Some(a));
++    }
++
++    #[test]
++    fn full_quarantine_leaks_instead_of_freeing() {
++        let mut w = WindowAllocator::new(1 << 30, 16, 1);
++        let a = w.alloc(PAGE).unwrap();
++        let b = w.alloc(PAGE).unwrap();
++        let _c = w.alloc(PAGE).unwrap();
++        assert_eq!(w.defer(1, a, PAGE), DeferOutcome::Deferred);
++        assert_eq!(w.defer(2, b, PAGE), DeferOutcome::Leaked);
++        assert!(w.alloc(PAGE) != Some(b));
++    }
++
++    /// The workload that wedged the real driver: a pool of live blobs of random
++    /// page-rounded sizes, randomly replaced. With the free list sized from the
++    /// live bound, nothing is ever dropped and nothing leaks.
++    #[test]
++    fn random_churn_never_drops_or_leaks() {
++        let live_max = 300usize;
++        let mut w = WindowAllocator::new(8 << 30, live_max, 64);
++        w.set_reserve(1 << 30);
++        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
++        let mut next = || {
++            rng ^= rng << 13;
++            rng ^= rng >> 7;
++            rng ^= rng << 17;
++            rng
++        };
++        let mut live: Vec<Option<(u64, u64)>> = alloc::vec![None; live_max];
++        for i in 0..200_000 {
++            let k = (next() % live_max as u64) as usize;
++            if let Some((o, l)) = live[k].take() {
++                if i % 7 == 0 {
++                    // Some frees go through the quarantine, as adopted blobs do.
++                    assert_eq!(w.defer(k as u32, o, l), DeferOutcome::Deferred);
++                    assert_eq!(w.release_deferred(k as u32, |o| panic!("{o:?}")), 1);
++                } else {
++                    assert_eq!(w.free(o, l), FreeOutcome::Freed);
++                }
++            }
++            let len = ((next() % (8 << 20)) + 256 + PAGE - 1) & !(PAGE - 1);
++            let o = w.alloc(len).expect("window exhausted with ~1.2 GB live of 7 GB");
++            live[k] = Some((o, len));
++            if i % 1000 == 0 {
++                check_invariant(&w);
++                assert!(w.free_range_count() <= live_max);
++            }
++        }
++        for (o, l) in live.into_iter().flatten() {
++            assert_eq!(w.free(o, l), FreeOutcome::Freed);
++        }
++        assert_eq!(w.free_range_count(), 0);
++        assert_eq!(w.next_offset, w.reserve, "space leaked");
++    }
++}
+diff --git a/kmd_render/src/adapter/scanout.rs b/kmd_render/src/adapter/scanout.rs
+index 3f49059..b3bbd05 100644
+--- a/kmd_render/src/adapter/scanout.rs
++++ b/kmd_render/src/adapter/scanout.rs
+@@ -729,6 +729,21 @@ impl AdapterContext {
+             b"WnRcf",
+             crate::virtio::gpu::WINDOW_RECONFIG_REFUSED.load(Ordering::Relaxed),
+         );
++        // Window allocator health. All three must read 0: WnDrop = freed ranges
++        // lost to a full free list, WnOvl = refused double frees, WnDfL = ranges
++        // leaked because the deferred-free quarantine was full.
++        crate::diag::record_named_bytes(
++            b"WnDrop",
++            crate::virtio::gpu::WINDOW_RANGE_DROPS.load(Ordering::Relaxed),
++        );
++        crate::diag::record_named_bytes(
++            b"WnOvl",
++            crate::virtio::gpu::WINDOW_FREE_OVERLAPS.load(Ordering::Relaxed),
++        );
++        crate::diag::record_named_bytes(
++            b"WnDfL",
++            crate::virtio::gpu::WINDOW_DEFER_LEAKS.load(Ordering::Relaxed),
++        );
+         crate::diag::record_named_bytes(
+             b"WtTbl",
+             crate::virtio::gpu::FENCE_WAIT_TABLE_FULL.load(Ordering::Relaxed),
+diff --git a/kmd_render/src/ddi/display.rs b/kmd_render/src/ddi/display.rs
+index d121a28..177c989 100644
+--- a/kmd_render/src/ddi/display.rs
++++ b/kmd_render/src/ddi/display.rs
+@@ -39,6 +39,12 @@ static PRESENT_TRACE_TICK: AtomicU32 = AtomicU32::new(0);
+ /// render thread. Non-success statuses remain immediate; successful results
+ /// need only the same first/every-600th live refresh as the identity block.
+ static PRESENT_RESULT_TRACE_TICK: AtomicU32 = AtomicU32::new(0);
++/// Drives the success-result mirror for `VpDSt` in
++/// `process_deferred_vidpn_source_address`. Non-success statuses remain
++/// immediate; successful deferred flips sample at the same first/every-600th
++/// cadence as `PBRet` so steady-state 60 Hz flips do not write the SYSTEM hive
++/// on every frame from the single HPD worker.
++static DEFERRED_VIDPN_STATUS_TICK: AtomicU32 = AtomicU32::new(0);
+ pub static PRESENT_LAST_SRC_COUNT: AtomicU32 = AtomicU32::new(0);
+ pub static PRESENT_LAST_DST_COUNT: AtomicU32 = AtomicU32::new(0);
+ pub static PRESENT_LAST_DMA_SIZE: AtomicU32 = AtomicU32::new(0);
+@@ -1050,6 +1056,18 @@ unsafe fn dxgkddi_present_inner(
+ /// only when both that admission and the producer stream boundary are ready.
+ /// There is no timer or producer poll: every promotion/completion signals HPD.
+ pub(crate) fn service_windowed_blt(passive: PassiveLevel, adapter: &AdapterContext) {
++    // Most HPD wakeups (scanout dirty, completions, config change) carry no
++    // WindowedBlt edge. Check under `virtio_lock` alone before taking the
++    // scanout-lifecycle and venus mutexes: otherwise every wakeup queues behind
++    // whichever thread holds venus (allocation, a fence wait), and the scanout
++    // refresh this worker does next waits with it, stalling the whole desktop.
++    // New work signals `hpd_event` after publishing, so a skip cannot strand it.
++    if !adapter
++        .with_virtio(|v| v.windowed_blt_may_have_work())
++        .unwrap_or(true)
++    {
++        return;
++    }
+     adapter.with_scanout_lifecycle(passive, |lock| {
+         let submit = lock.with_venus_client(|client| {
+             let request = adapter
+@@ -1743,6 +1761,14 @@ pub(crate) fn process_deferred_vidpn_source_address(
+     passive: PassiveLevel,
+     adapter: &AdapterContext,
+ ) {
++    // Most HPD wakeups (flush completion, scanout refresh, WindowedBlt) carry
++    // no deferred SetVidPnSourceAddress. Check lock-free before acquiring
++    // `scanout_mutex` so a concurrent DestroyAllocation or Present cannot stall
++    // unrelated HPD work. Every non-zero writer signals `hpd_event` after
++    // publishing `pending_vidpn_allocation`, so skipping here cannot strand it.
++    if adapter.pending_vidpn_allocation.load(Ordering::Acquire) == 0 {
++        return;
++    }
+     let status = adapter.with_scanout_lifecycle(passive, |lock| {
+         let raw = adapter.pending_vidpn_allocation.swap(0, Ordering::AcqRel);
+         if raw == 0 {
+@@ -1751,7 +1777,9 @@ pub(crate) fn process_deferred_vidpn_source_address(
+         Some(unsafe { apply_deferred_vidpn_source_address_locked(adapter, lock, raw as HANDLE) })
+     });
+     if let Some(status) = status {
+-        crate::diag::record_named_bytes(b"VpDSt", status as u32);
++        if status != STATUS_SUCCESS || crate::diag::sample_tick(&DEFERRED_VIDPN_STATUS_TICK) {
++            crate::diag::record_named_bytes(b"VpDSt", status as u32);
++        }
+     }
+ }
+ 
+@@ -2336,7 +2364,8 @@ unsafe fn program_vidpn_source_inner(
+     let source_address_n = VIDPN_SOURCE_ADDRESS_COUNT
+         .fetch_add(1, Ordering::Relaxed)
+         .wrapping_add(1);
+-    let trace_tick = source_address_n == 1 || source_address_n % 600 == 0;
++    let trace_tick =
++        crate::diag::level() >= 1 || source_address_n == 1 || source_address_n % 600 == 0;
+     if trace_tick {
+         crate::diag::record_named_bytes(b"VpSA", source_address_n);
+     }
+@@ -2418,7 +2447,11 @@ unsafe fn program_vidpn_source_inner(
+     if already_bound {
+         trace.flags |= flags::ALREADY_BOUND;
+     }
+-    if !already_bound || trace_tick {
++    // Sampled on `trace_tick` rather than `!already_bound`: a rotating 3-buffer
++    // direct-scanout swapchain has `!already_bound == true` on every 60 Hz flip,
++    // which otherwise issued 7 synchronous SYSTEM-hive registry writes per
++    // frame while holding `scanout_mutex`.
++    if trace_tick {
+         crate::diag::record_named_bytes(b"ScRid", target.resource_id());
+         crate::diag::record_named_bytes(b"ScPch", target.pitch());
+         crate::diag::record_named_bytes(b"ScOff", target.plane_offset());
+@@ -2708,8 +2741,11 @@ unsafe fn program_vidpn_source_inner(
+         if adopted {
+             // Registry diagnostics are PASSIVE-only. The notify closure above
+             // runs at DISPATCH_LEVEL and must remain atomics/event/transport
+-            // state only.
+-            crate::diag::record_named_bytes(b"ScPub", target.resource_id());
++            // state only. Sampled on `trace_tick` to avoid a per-flip registry
++            // write under `scanout_mutex`.
++            if trace_tick {
++                crate::diag::record_named_bytes(b"ScPub", target.resource_id());
++            }
+         } else {
+             crate::ddi::scanout_trace::note_fast_bind_late();
+             // The host accepted this direct SET, but a newer wire sequence has
+@@ -2743,7 +2779,7 @@ unsafe fn program_vidpn_source_inner(
+             still_bound
+         });
+     }
+-    if !already_bound || trace_tick {
++    if trace_tick {
+         crate::diag::record_named_bytes(b"ScSet", 1);
+     }
+ 
+@@ -2758,7 +2794,7 @@ unsafe fn program_vidpn_source_inner(
+         // candidate; the matching Render marker and used-ring retirement are
+         // the sole producers of the dirty edge. This prevents the host from
+         // sampling an OPTIMAL primary before DWM's Venus work completes.
+-        if !already_bound {
++        if trace_tick {
+             crate::diag::record_named_bytes(b"ScCpy", 2);
+             crate::diag::record_named_bytes(b"ScFlu", 3);
+         }
+@@ -2883,7 +2919,7 @@ unsafe fn program_vidpn_source_inner(
+         )
+     } {
+         Ok(fence) => {
+-            if !already_bound {
++            if trace_tick {
+                 crate::diag::record_named_bytes(b"ScCpy", 1);
+                 crate::diag::record_named_bytes(b"ScFnc", fence as u32);
+                 crate::diag::record_named_bytes(b"ScFlu", 2); // async completion path
+diff --git a/kmd_render/src/ddi/escape.rs b/kmd_render/src/ddi/escape.rs
+index 5f9fdb4..fe3ad16 100644
+--- a/kmd_render/src/ddi/escape.rs
++++ b/kmd_render/src/ddi/escape.rs
+@@ -1393,9 +1393,10 @@ fn escape_present_stream(
+             Err(error) => error.into(),
+         },
+         HELIOS_PRESENT_STREAM_OP_UNREGISTER => {
++            let mut needs_dpc = false;
+             let status = match adapter.with_wddm_notify_lock(|guard| {
+                 guard.with_virtio(|order, v| {
+-                    v.drain_used();
++                    needs_dpc = v.drain_used();
+                     v.unregister_present_stream(order, owner, req.ctx_id, req.cookie)
+                 })
+             }) {
+@@ -1405,7 +1406,7 @@ fn escape_present_stream(
+                 Ok(false) => STATUS_INVALID_PARAMETER,
+                 Err(error) => error.into(),
+             };
+-            if status == STATUS_SUCCESS {
++            if status == STATUS_SUCCESS || needs_dpc {
+                 crate::ddi::interrupt::request_wddm_completion_dpc(adapter);
+             }
+             status
+@@ -1428,8 +1429,7 @@ fn escape_present_buffer_read(
+         Err(status) => return status,
+     };
+     let req = wire.read();
+-    let claim = adapter.with_virtio(|v| {
+-        v.drain_used();
++    let claim = crate::virtio::ctrl::with_virtio_drain(adapter, |v| {
+         v.claim_present_buffer_read(owner, req.ctx_id, req.cookie, req.resource_id, req.value)
+     });
+     let mut out = req;
+@@ -1770,6 +1770,9 @@ fn escape_release_blob(
+     {
+         // SAFETY: PASSIVE, in the creating process; pair from a prior MAP_BLOB.
+         unsafe { unmap_io_pages_from_user(user_va, mdl as wdk_sys::PMDL) };
++        // For an adopted blob whose allocation is already destroyed, this may
++        // have been the last view keeping its window range parked.
++        ctrl::release_window_if_unmapped(adapter, req.resource_id);
+     }
+     match ctrl::release_blob_for_owner(passive, adapter, owner, req.ctx_id, req.resource_id) {
+         Ok(()) => STATUS_SUCCESS,
+diff --git a/kmd_render/src/ddi/hpd.rs b/kmd_render/src/ddi/hpd.rs
+index 14ab81f..fa04294 100644
+--- a/kmd_render/src/ddi/hpd.rs
++++ b/kmd_render/src/ddi/hpd.rs
+@@ -239,9 +239,11 @@ pub unsafe extern "C" fn hpd_thread_routine(context: *mut c_void) {
+ 
+         // Publish the unsampled scanout-bind trace. This is the ONE PASSIVE
+         // site that mirrors it; accumulation happens at DIRQL/DISPATCH with
+-        // atomics only. Throttled inside `dump_periodic` — a dump is ~120
+-        // registry writes, so it must never run per frame. Placed after the
+-        // deferred programming so a dump reflects the bind that just ran.
++        // atomics only. Gated on `DiagLevel >= 1` and throttled inside
++        // `dump_periodic` — a full dump is 279 synchronous registry writes, so
++        // it must not stall the single display worker on default boots. Placed
++        // after the deferred programming so a dump reflects the bind that just
++        // ran.
+         crate::ddi::scanout_trace::dump_periodic(adapter);
+ 
+         // T6/R901 deleted the `ScanoutDiag` forced-rebind experiment that used
+diff --git a/kmd_render/src/ddi/scanout_trace.rs b/kmd_render/src/ddi/scanout_trace.rs
+index c3dea47..d595648 100644
+--- a/kmd_render/src/ddi/scanout_trace.rs
++++ b/kmd_render/src/ddi/scanout_trace.rs
+@@ -963,7 +963,20 @@ pub(crate) fn dump(adapter: &crate::adapter::AdapterContext) {
+ }
+ 
+ /// Throttled [`dump`] for the HPD worker loop. PASSIVE_LEVEL only.
++///
++/// Gated behind `DiagLevel >= 1`: a full dump executes 279 synchronous
++/// `RtlWriteRegistryValue` calls (61 scalars + 64 ring slots + 144 histogram
++/// entries + 10 read-ledger counters) on the single display worker thread, and
++/// `DUMP_EVERY = 128` fires roughly once per second at 60 Hz desktop activity.
++/// Any Windows SYSTEM-hive flush (`CmpRegistryLock` contention) during those
++/// 279 writes stalls the HPD worker and freezes desktop flip retirement.
++/// Production health counters remain mirrored every 600 refreshes by
++/// `AdapterContext::pacing_snapshot`; `DiagLevel >= 1` restores full periodic
++/// dumps, and atomic accumulation stays live regardless.
+ pub(crate) fn dump_periodic(adapter: &crate::adapter::AdapterContext) {
++    if crate::diag::level() == 0 {
++        return;
++    }
+     let n = DUMP_TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+     if n == 1 || n % DUMP_EVERY == 0 {
+         dump(adapter);
+diff --git a/kmd_render/src/device.rs b/kmd_render/src/device.rs
+index 8dc4ecc..0213684 100644
+--- a/kmd_render/src/device.rs
++++ b/kmd_render/src/device.rs
+@@ -339,16 +339,20 @@ pub unsafe extern "C" fn dxgkddi_destroy_device(h_device: *mut c_void) -> NTSTAT
+         // DISPATCH). One acquisition per entry was O(n) acquisitions and O(n^2)
+         // comparisons, and MAX_MAPPINGS is 8192 because a DOOM level load really
+         // does hold thousands.
+-        let mut batch = [(0u64, 0usize); MAPPING_DRAIN_BATCH];
++        let mut batch = [(0u64, 0usize, 0u32); MAPPING_DRAIN_BATCH];
+         loop {
+             let n = adapter.mappings.drain_for(owner, &mut batch);
+             if n == 0 {
+                 break;
+             }
+-            for &(user_va, mdl) in &batch[..n] {
++            for &(user_va, mdl, resource_id) in &batch[..n] {
+                 // SAFETY: PASSIVE_LEVEL in the creating process; pair from a
+                 // prior MAP_BLOB on this device handle.
+                 unsafe { crate::ddi::unmap_io_pages_from_user(user_va, mdl as *mut wdk_sys::MDL) };
++                // If the blob's allocation was destroyed while this view was
++                // live, its window range is parked; this may have been the last
++                // view of it.
++                crate::virtio::ctrl::release_window_if_unmapped(adapter, resource_id);
+             }
+         }
+         // Reclaim any virtio blobs / contexts this device allocated but did not
+diff --git a/kmd_render/src/mapping.rs b/kmd_render/src/mapping.rs
+index 19d587b..7ff4343 100644
+--- a/kmd_render/src/mapping.rs
++++ b/kmd_render/src/mapping.rs
+@@ -172,6 +172,17 @@ impl MappingTable {
+         // the lock. Release is now a Drop obligation.
+     }
+ 
++    /// True if ANY device still has a user view of `resource_id`. Gates the
++    /// release of a window range deferred at DestroyAllocation
++    /// (`ctrl::release_window_if_unmapped`).
++    pub fn has_resource(&self, resource_id: u32) -> bool {
++        self.entries
++            .lock()
++            .as_slice()
++            .iter()
++            .any(|m| m.resource_id == resource_id)
++    }
++
+     /// Current live-mapping count (QUERY_STATS v2).
+     pub fn live(&self) -> u32 {
+         self.entries.lock().len() as u32
+@@ -204,7 +215,11 @@ impl MappingTable {
+     /// `out` is a caller-provided stack array so nothing allocates here, and it
+     /// is deliberately small — a large on-stack collection of ALL entries is
+     /// what the one-at-a-time version was avoiding, and that reason still holds.
+-    pub fn drain_for(&self, owner: usize, out: &mut [(u64, usize)]) -> usize {
++    ///
++    /// Each entry is `(user_va, mdl, resource_id)`; the id lets the caller
++    /// release a window range deferred for that resource once its last view is
++    /// gone.
++    pub fn drain_for(&self, owner: usize, out: &mut [(u64, usize, u32)]) -> usize {
+         if out.is_empty() {
+             return 0;
+         }
+@@ -216,7 +231,7 @@ impl MappingTable {
+                 // swap_remove moves the last element into slot i, so do NOT
+                 // advance — it has not been tested yet.
+                 let m = entries.swap_remove(i);
+-                out[n] = (m.user_va, m.mdl);
++                out[n] = (m.user_va, m.mdl, m.resource_id);
+                 n += 1;
+             } else {
+                 i += 1;
+diff --git a/kmd_render/src/virtio/counters.rs b/kmd_render/src/virtio/counters.rs
+index 91980b6..ed70dcb 100644
+--- a/kmd_render/src/virtio/counters.rs
++++ b/kmd_render/src/virtio/counters.rs
+@@ -515,7 +515,17 @@ pub static RESOURCE_FULL_REJECTS: AtomicU32 = AtomicU32::new(0);
+ /// Context tracking slots dropped because the context table was full.
+ pub static CONTEXT_FULL_DROPS: AtomicU32 = AtomicU32::new(0);
+ /// Freed window ranges dropped because the free list was full (leaked offsets).
++/// Must stay 0: the free list is sized from MAX_BLOBS so it cannot fill while
++/// the allocator's non-adjacency invariant holds (`helios_kmd_logic::window_alloc`).
+ pub static WINDOW_RANGE_DROPS: AtomicU32 = AtomicU32::new(0);
++/// Window frees refused because the range overlaps space already free (a
++/// double free or a never-issued range). Must stay 0; the free list is left
++/// untouched instead of being corrupted.
++pub static WINDOW_FREE_OVERLAPS: AtomicU32 = AtomicU32::new(0);
++/// Window ranges LEAKED because the deferred-free quarantine was full. Freeing
++/// them instead would let the next blob placed there be read and written
++/// through a stale user view of the destroyed one.
++pub static WINDOW_DEFER_LEAKS: AtomicU32 = AtomicU32::new(0);
+ /// `configure_window_reserve` refusals — offsets had already been issued. Must
+ /// stay 0: a nonzero value means someone tried to move the VidMm partition out
+ /// from under live mappings.
+diff --git a/kmd_render/src/virtio/ctrl.rs b/kmd_render/src/virtio/ctrl.rs
+index 241d21d..5cf8643 100644
+--- a/kmd_render/src/virtio/ctrl.rs
++++ b/kmd_render/src/virtio/ctrl.rs
+@@ -149,6 +149,27 @@ impl Budget {
+     }
+ }
+ 
++/// Run `f` under `virtio_lock` after opportunistically draining the used ring,
++/// and prompt the completion DPC (outside the lock) if the drain popped any
++/// completion whose WDDM/scanout follow-up lives in `drain_used_and_complete`.
++///
++/// Prevents a delayed or lost INTx from leaving a drained `AsyncVenus`,
++/// `AsyncScanoutBind`, or abandoned `Sync` scanout bind stranded without
++/// notifying VidSch or applying its fast-bind completion.
++pub(crate) fn with_virtio_drain<R>(
++    adapter: &AdapterContext,
++    f: impl FnOnce(&mut super::VirtioGpu) -> R,
++) -> Result<R, crate::error::NotStarted> {
++    let (needs_dpc, out) = adapter.with_virtio(|v| {
++        let needs_dpc = v.drain_used();
++        (needs_dpc, f(v))
++    })?;
++    if needs_dpc {
++        crate::ddi::interrupt::request_wddm_completion_dpc(adapter);
++    }
++    Ok(out)
++}
++
+ /// PASSIVE sleep for ~`ms` milliseconds.
+ pub(crate) fn sleep_ms(_passive: PassiveLevel, ms: u64) {
+     let mut interval: LARGE_INTEGER = unsafe { core::mem::zeroed() };
+@@ -162,7 +183,17 @@ pub(crate) fn sleep_ms(_passive: PassiveLevel, ms: u64) {
+ // milliseconds can be up to ~16N of real time. Every budget in this module is
+ // nominal for that reason; do not read one as wall clock.
+ 
+-/// Wait on `block` for up to `total_ms`, in adaptive slices (1 ms → 1 s),
++/// Maximum single poll slice in [`wait_block`], in milliseconds.
++///
++/// The KEVENT (ISR -> DPC -> drain -> signal) is the normal wake source; this
++/// slice only bounds how long a lost or delayed level-triggered PCI INTx can
++/// leave a completed entry sitting in the used ring before `wait_block` drains
++/// it opportunistically. Capping at 16 ms instead of 1,000 ms bounds any
++/// missed-IRQ stall to ~16 ms instead of ~1 s while keeping overhead negligible
++/// (~62 ring peeks/s only while a sync wait has already exceeded 16 ms).
++const WAIT_BLOCK_MAX_SLICE_MS: u64 = 16;
++
++/// Wait on `block` for up to `total_ms`, in adaptive slices (1 ms → 16 ms),
+ /// opportunistically draining the used ring after each slice so a lost
+ /// interrupt costs only slice latency. Returns whether the block completed.
+ ///
+@@ -226,9 +257,9 @@ fn wait_block(
+             return true;
+         }
+         waited += this_slice;
+-        slice = (slice * 2).min(1_000);
++        slice = (slice * 2).min(WAIT_BLOCK_MAX_SLICE_MS);
+         // Interrupt-loss tolerance: drain whatever completed.
+-        let _ = adapter.with_virtio(|v| v.drain_used());
++        let _ = with_virtio_drain(adapter, |_| ());
+     }
+ }
+ 
+@@ -348,57 +379,90 @@ fn ctrl_roundtrip(
+         // checking accepts. A future retry arm that forgets to hand the buffer back
+         // is then a *compile* error, where the take-then-expect this replaces was a
+         // `KeBugCheck` inside a DDI on the next iteration.
+-        let mut budget = Budget::new(ENQUEUE_RETRY_MAX_MS);
+-        let token: SyncTicket = loop {
+-            let res = adapter.with_virtio(move |v| {
+-                v.drain_used();
+-                let queued = v.enqueue_sync(
+-                    meta,
+-                    in0_len,
+-                    in1_len,
+-                    resp_len,
+-                    block.as_ptr(),
+-                    bind.map(|bind| (bind.resource_id, bind.request)),
+-                    |resource_id| adapter.mint_scanout_bind_seq(resource_id),
+-                );
+-                // The sequence is minted by `enqueue_sync` after its descriptor
+-                // was accepted and before it is published to the device.  Keep
+-                // the caller's value in lockstep with the in-flight lifecycle
+-                // tag, so a late response after waiter abandonment can still
+-                // update the host-selection ledger.
+-                match queued {
+-                    Ok((ticket, seq)) => {
+-                        if let (Some(bind), Some(seq)) = (bind, seq) {
+-                            bind.seq_out.set(seq);
+-                            if let Some(timeline) = bind.timeline {
+-                                crate::ddi::scanout_timeline::note(
+-                                    crate::ddi::scanout_timeline::kind::SYNC_SET_PUBLISH,
+-                                    timeline.flags | crate::ddi::scanout_timeline::flag::SUCCESS,
+-                                    timeline.present_epoch,
+-                                    timeline.carried_watermark,
+-                                    seq,
+-                                    bind.resource_id,
+-                                    0,
+-                                );
++        let token: SyncTicket = {
++            let space_wake = adapter.knobs().submit_space_wake;
++            let mut space_waiter: Option<crate::adapter::ControlSpaceWaiter<'_>> = None;
++            let mut retry_qpc = 0;
++            let mut retry_started: Option<u64> = None;
++            let mut budget = Budget::new(ENQUEUE_RETRY_MAX_MS);
++            loop {
++                let waiter_ref = &space_waiter;
++                let res = with_virtio_drain(adapter, move |v| {
++                    let queued = v.enqueue_sync(
++                        meta,
++                        in0_len,
++                        in1_len,
++                        resp_len,
++                        block.as_ptr(),
++                        bind.map(|bind| (bind.resource_id, bind.request)),
++                        |resource_id| adapter.mint_scanout_bind_seq(resource_id),
++                    );
++                    // The sequence is minted by `enqueue_sync` after its descriptor
++                    // was accepted and before it is published to the device.  Keep
++                    // the caller's value in lockstep with the in-flight lifecycle
++                    // tag, so a late response after waiter abandonment can still
++                    // update the host-selection ledger.
++                    match queued {
++                        Ok((ticket, seq)) => {
++                            if let (Some(bind), Some(seq)) = (bind, seq) {
++                                bind.seq_out.set(seq);
++                                if let Some(timeline) = bind.timeline {
++                                    crate::ddi::scanout_timeline::note(
++                                        crate::ddi::scanout_timeline::kind::SYNC_SET_PUBLISH,
++                                        timeline.flags
++                                            | crate::ddi::scanout_timeline::flag::SUCCESS,
++                                        timeline.present_epoch,
++                                        timeline.carried_watermark,
++                                        seq,
++                                        bind.resource_id,
++                                        0,
++                                    );
++                                }
+                             }
++                            Ok(ticket)
+                         }
+-                        Ok(ticket)
++                        Err((m_back, VirtioError::QueueFull)) => {
++                            if let Some(waiter) = waiter_ref {
++                                waiter.reset_after_full(v);
++                            }
++                            Err((m_back, VirtioError::QueueFull))
++                        }
++                        Err(error) => Err(error),
+                     }
+-                    Err(error) => Err(error),
+-                }
+-            });
+-            match res {
+-                Err(_) => return Err(VirtioError::DeviceError), // transport gone
+-                Ok(Ok(ticket)) => break ticket,
+-                Ok(Err((m_back, VirtioError::QueueFull))) => {
+-                    meta = m_back;
+-                    if budget.charge_slice() {
+-                        return Err(VirtioError::QueueFull);
++                });
++                match res {
++                    Err(_) => return Err(VirtioError::DeviceError), // transport gone
++                    Ok(Ok(ticket)) => break ticket,
++                    Ok(Err((m_back, VirtioError::QueueFull))) => {
++                        meta = m_back;
++                        let retries_exhausted = budget.charge_slice();
++                        let elapsed = if space_wake {
++                            // SAFETY: nonpageable monotonic query with valid required
++                            // QPC output storage.
++                            let now = unsafe { KeQueryInterruptTimePrecise(&mut retry_qpc) };
++                            let started = *retry_started.get_or_insert(now);
++                            now.saturating_sub(started)
++                        } else {
++                            u64::MAX
++                        };
++                        if retries_exhausted && elapsed >= ENQUEUE_RETRY_MAX_MS * 10_000 {
++                            return Err(VirtioError::QueueFull);
++                        }
++                        if space_wake && space_waiter.is_none() {
++                            space_waiter = Some(adapter.control_space_waiter());
++                            // Registration may race reclamation: retry under the lock
++                            // before the first wait, so that wake cannot be lost.
++                            continue;
++                        }
++                        reap_parked(passive, adapter);
++                        if let Some(waiter) = &space_waiter {
++                            waiter.wait(passive)?;
++                        } else {
++                            sleep_ms(passive, RETRY_SLICE_MS);
++                        }
+                     }
+-                    reap_parked(passive, adapter);
+-                    sleep_ms(passive, RETRY_SLICE_MS);
++                    Ok(Err((_m, e))) => return Err(e), // dropped here at PASSIVE
+                 }
+-                Ok(Err((_m, e))) => return Err(e), // dropped here at PASSIVE
+             }
+         };
+ 
+@@ -413,10 +477,7 @@ fn ctrl_roundtrip(
+             // error class. The fake-success half is masked here because all three
+             // callers re-validate resp_is_ok on the returned bytes and a zeroed
+             // response fails that, but the missing evidence was real.
+-            match adapter.with_virtio(|v| {
+-                v.drain_used();
+-                v.abandon_sync(token, block.as_ptr())
+-            }) {
++            match with_virtio_drain(adapter, |v| v.abandon_sync(token, block.as_ptr())) {
+                 // The drain already signalled us; the response bytes are valid.
+                 Ok(SyncOutcome::AlreadyCompleted) => {}
+                 Ok(SyncOutcome::Abandoned) => {
+@@ -826,8 +887,7 @@ pub fn resource_flush_async(
+         DmaBuffer::new(passive, request.len() + response_len).ok_or(VirtioError::OutOfMemory)?;
+     meta.as_mut_slice()[..request.len()].copy_from_slice(request);
+ 
+-    let queued = adapter.with_virtio(move |v| {
+-        v.drain_used();
++    let queued = with_virtio_drain(adapter, move |v| {
+         v.enqueue_async_control(
+             meta,
+             request.len(),
+@@ -1181,7 +1241,7 @@ pub fn release_blob_for_owner(
+     terminal?;
+     if mapped {
+         let _ = resource_unmap_blob(passive, adapter, res);
+-        let _ = adapter.with_virtio(|v| v.free_window_range_pub(map_offset, map_len));
++        retire_window_range(adapter, res, map_offset, map_len);
+     }
+     let first_teardown = adapter
+         .with_virtio(|v| v.take_live_resource(res))
+@@ -1246,7 +1306,7 @@ pub fn release_blobs_for_owner(
+         }
+         if mapped {
+             let _ = resource_unmap_blob(passive, adapter, res);
+-            let _ = adapter.with_virtio(|v| v.free_window_range_pub(map_offset, map_len));
++            retire_window_range(adapter, res, map_offset, map_len);
+         }
+         let first_teardown = adapter
+             .with_virtio(|v| v.take_live_resource(res))
+@@ -1266,6 +1326,43 @@ pub fn release_blobs_for_owner(
+     }
+ }
+ 
++/// Return a torn-down blob's window range, unless some process still has a
++/// user view of it.
++///
++/// A `MAP_BLOB` view is an MDL over the BAR pages at this offset in the
++/// mapping process's address space, and it outlives the blob until that
++/// process sends `RELEASE_BLOB` or its device is destroyed. That is routine
++/// for an adopted (shared) blob, whose `DestroyAllocation` may run while the
++/// creator, or another process that opened it, is still mapped. Freeing the
++/// range then let the next blob placed there be read and written through the
++/// stale view: another resource's contents, possibly another process's.
++///
++/// So the range is parked first and released only once the mapping table holds
++/// no view of `resource_id`. Park-then-check (here) against remove-then-check
++/// ([`release_window_if_unmapped`] at every mapping removal) means whichever
++/// side observes "no views" second does the release, so a concurrent removal
++/// can neither strand the range nor free it early. Resource ids are never
++/// reused, so no new view can appear.
++pub fn retire_window_range(adapter: &AdapterContext, resource_id: u32, offset: u64, len: u64) {
++    let _ = adapter.with_virtio(|v| v.defer_window_range_pub(resource_id, offset, len));
++    release_window_if_unmapped(adapter, resource_id);
++}
++
++/// Free any window range parked for `resource_id` if no user view of it
++/// remains. Called after every mapping-table removal; a no-op when nothing is
++/// parked. The parked check comes first so device teardown, which calls this
++/// once per drained view, does not rescan the whole mapping table each time.
++/// It cannot lose a release: a range parked after this check is released by
++/// the parker's own check in [`retire_window_range`].
++pub fn release_window_if_unmapped(adapter: &AdapterContext, resource_id: u32) {
++    let parked = adapter
++        .with_virtio(|v| v.has_deferred_window_pub(resource_id))
++        .unwrap_or(false);
++    if parked && !adapter.mappings.has_resource(resource_id) {
++        let _ = adapter.with_virtio(|v| v.release_deferred_window_pub(resource_id));
++    }
++}
++
+ /// Drop the KMD-internal (owner-0) blob slot for an allocation at
+ /// DestroyAllocation time, unmapping the window mapping the GDI executor may
+ /// have opened. Returns `true` if a live mapping was unmapped here (the caller
+@@ -1289,7 +1386,7 @@ pub fn forget_allocation_blob(
+     };
+     if mapped {
+         let _ = resource_unmap_blob(passive, adapter, resource_id);
+-        let _ = adapter.with_virtio(|v| v.free_window_range_pub(map_offset, map_len));
++        retire_window_range(adapter, resource_id, map_offset, map_len);
+         return true;
+     }
+     false
+@@ -1454,8 +1551,7 @@ fn submit_venus_async_inner(
+     let mut budget = Budget::new(ENQUEUE_RETRY_MAX_MS);
+     loop {
+         let waiter_ref = &space_waiter;
+-        let res = adapter.with_virtio(move |v| {
+-            v.drain_used();
++        let res = with_virtio_drain(adapter, move |v| {
+             let result = match present_stream {
+                 Some((stream_owner, cookie, value)) => v.enqueue_async_submit_present_stream(
+                     stream_owner,
+@@ -1611,8 +1707,7 @@ pub fn submit_venus_async_scanout(
+     // to attach it, so it necessarily lands on the ring the drain honours.
+     let notify = adapter.scanout_notify(primary_address, ticket);
+ 
+-    display_submit_outcome(adapter.with_virtio(move |v| {
+-        v.drain_used();
++    display_submit_outcome(with_virtio_drain(adapter, move |v| {
+         v.enqueue_scanout_submit(ctx_id, meta, venus, venus_len, notify)
+     }))
+ }
+@@ -1638,9 +1733,9 @@ pub fn submit_venus_async_present(
+     // path above: used-ring retirement still represents GPU completion, but an
+     // ordinary app/DWM BLT must not mark the physical scanout dirty or wake the
+     // display refresh worker.
+-    display_submit_outcome(adapter.with_virtio(move |v| {
+-        v.drain_used();
+-        match present_buffer_write {
++    display_submit_outcome(with_virtio_drain(
++        adapter,
++        move |v| match present_buffer_write {
+             Some(resource_id) => v.enqueue_async_submit_present_buffer(
+                 ctx_id,
+                 crate::virtio::gpu::SCANOUT_RING_IDX,
+@@ -1656,8 +1751,8 @@ pub fn submit_venus_async_present(
+                 venus,
+                 venus_len,
+             ),
+-        }
+-    }))
++        },
++    ))
+ }
+ 
+ /// Legacy inline Present cannot leave the callback and retry asynchronously.
+@@ -1672,11 +1767,7 @@ pub fn begin_present_buffer_write_legacy(
+     // Nominal 320 ms = roughly 5 s at Windows' common 15.6 ms timer quantum.
+     let mut budget = Budget::new(320);
+     loop {
+-        let state = adapter
+-            .with_virtio(|v| {
+-                v.drain_used();
+-                v.try_begin_present_buffer_write(resource_id)
+-            })
++        let state = with_virtio_drain(adapter, |v| v.try_begin_present_buffer_write(resource_id))
+             .map_err(|_| VirtioError::DeviceError)?;
+         match state {
+             crate::virtio::gpu::PresentBufferWriteBegin::Acquired => return Ok(()),
+@@ -1703,11 +1794,7 @@ pub fn begin_present_buffer_teardown(
+ ) -> Result<(), VirtioError> {
+     let mut budget = Budget::new(320);
+     loop {
+-        let ready = adapter
+-            .with_virtio(|v| {
+-                v.drain_used();
+-                v.begin_present_buffer_teardown(resource_id)
+-            })
++        let ready = with_virtio_drain(adapter, |v| v.begin_present_buffer_teardown(resource_id))
+             .map_err(|_| VirtioError::DeviceError)?;
+         if ready {
+             return Ok(());
+@@ -1731,8 +1818,7 @@ pub fn submit_venus_async_windowed_blt(
+     stream_boundary: u64,
+ ) -> Result<u64, VirtioError> {
+     let (meta, venus, venus_len) = stage_display_submit(passive, adapter, stream)?;
+-    display_submit_outcome(adapter.with_virtio(move |v| {
+-        v.drain_used();
++    display_submit_outcome(with_virtio_drain(adapter, move |v| {
+         v.enqueue_async_submit_windowed_blt(
+             adapter,
+             ctx_id,
+@@ -1784,10 +1870,8 @@ pub fn wait_fence(
+     SyncWaitBlock::with(|block| {
+         let mut full_retries = 0u32;
+         loop {
+-            let prep = adapter.with_virtio(|v| {
+-                v.drain_used();
+-                v.fence_wait_prepare(fence_id, block.as_ptr())
+-            });
++            let prep =
++                with_virtio_drain(adapter, |v| v.fence_wait_prepare(fence_id, block.as_ptr()));
+             match prep {
+                 Err(_) => return WaitFenceOutcome::Invalid, // transport gone
+                 Ok(FenceWaitPrep::Complete) => return WaitFenceOutcome::Complete,
+@@ -1833,10 +1917,7 @@ pub fn wait_fence(
+         if wait_block(passive, adapter, block, total_ms) {
+             return WaitFenceOutcome::Complete;
+         }
+-        match adapter.with_virtio(|v| {
+-            v.drain_used();
+-            v.fence_wait_cancel(block.as_ptr())
+-        }) {
++        match with_virtio_drain(adapter, |v| v.fence_wait_cancel(block.as_ptr())) {
+             Ok(true) => WaitFenceOutcome::Complete,
+             Ok(false) => {
+                 FENCE_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+diff --git a/kmd_render/src/virtio/gpu/mod.rs b/kmd_render/src/virtio/gpu/mod.rs
+index 993c5f6..0c37e88 100644
+--- a/kmd_render/src/virtio/gpu/mod.rs
++++ b/kmd_render/src/virtio/gpu/mod.rs
+@@ -131,10 +131,15 @@ pub(crate) const MAX_BLOBS: usize = 8192;
+ pub(super) const MAX_RESOURCES: usize = 16384;
+ /// Max concurrently-tracked virtio-gpu contexts (one per live device, generous).
+ const MAX_CONTEXTS: usize = 1024;
+-/// Max coalescing free ranges in the window allocator's free list. Overflow
+-/// drops the freed range (leaks window offset space) — counted in
+-/// `WINDOW_RANGE_DROPS`.
+-const MAX_WINDOW_RANGES: usize = 1024;
++/// Max window ranges held back by the deferred-free quarantine (a shared blob's
++/// range whose allocation was destroyed while some process still had it
++/// mapped). A range stays parked only while the mapping table holds a view of
++/// its resource, so the live count is bounded by `MAX_MAPPINGS`; the slack
++/// covers retires racing their own check. Full = the range is leaked, counted
++/// in `WINDOW_DEFER_LEAKS`, and should be unreachable. The free list's size is
++/// derived from `MAX_BLOBS` plus this (see `WindowAllocator::new`), so it cannot
++/// overflow either.
++const MAX_DEFERRED_WINDOW_RANGES: usize = crate::mapping::MAX_MAPPINGS_CAP as usize + 64;
+ /// Per-map size cap (also bounds the `IoAllocateMdl` ULONG length on the caller).
+ const MAX_BLOB_MAP_BYTES: u64 = 256 << 20;
+ 
+@@ -244,12 +249,6 @@ struct BlobSlot {
+     map_len: u64,
+ }
+ 
+-/// A free span in the host-visible window's offset space (bump + coalescing free).
+-#[derive(Clone, Copy)]
+-struct WindowRange {
+-    offset: u64,
+-    len: u64,
+-}
+ 
+ /// Point-in-time occupancy snapshot of the bounded tables (see
+ /// [`VirtioGpu::table_stats`]); consumed by `HELIOS_ESCAPE_QUERY_STATS`.
+@@ -1652,129 +1651,103 @@ pub(crate) static D3D12_EXACT_WATERMARK_USED: AtomicU32 = AtomicU32::new(0);
+ /// cannot wrap in the machine's lifetime.
+ const WIRE_FENCE_INSTANCE_STRIDE: u64 = 1 << 32;
+ 
+-/// The KMD's allocator for offsets inside the host-visible BAR window.
++/// The KMD's allocator for offsets inside the host-visible BAR window: a thin
++/// counting wrapper over [`helios_kmd_logic::window_alloc::WindowAllocator`],
++/// where the algorithm and its host tests live.
+ ///
+-/// Its three pieces — the high-water bump, the coalescing free list and the
+-/// VidMm reserve — were three loose fields of `VirtioGpu`, and the reserve was
+-/// installed by a plain setter two statements after `set_virtio` in StartDevice.
+-/// A SECOND `reserve_window_prefix` with a larger len would silently strand
+-/// every offset already issued below the new mark: `free_window_range` returns
+-/// early for `offset < reserve`, so those ranges could never be recycled and
+-/// nothing would say so.
++/// The reserve is immutable once any offset has been issued —
++/// [`VirtioGpu::configure_window_reserve`] refuses and counts otherwise (a
++/// second, larger reserve would strand every offset already issued below the
++/// new mark). It is a guarded setter rather than a construct-with-reserve
++/// because the reserve is computed from the window length AFTER
++/// `VirtioGpu::init` and installed under the device spinlock.
+ ///
+-/// The reserve is now immutable once any offset has been issued —
+-/// [`VirtioGpu::configure_window_reserve`] refuses and counts otherwise. It is a
+-/// guarded setter rather than a literal construct-with-reserve because the
+-/// reserve is computed from the window length AFTER `VirtioGpu::init` and
+-/// installed under the device spinlock, where allocating the free list's `Vec`
+-/// is forbidden.
++/// Both lists are allocated in `new` (PASSIVE); `alloc`/`free`/`defer` never
++/// allocate, so they are legal under the device spinlock.
+ struct WindowAllocator {
+-    /// Total bytes of the host-visible window (0 if the device exposes none).
+-    window_len: u64,
+-    /// First `reserve` bytes are OWNED BY VIDMM (the CPU-visible BAR memory
+-    /// segment, `query_adapter_info`): VidMm's segment allocator assigns offsets
+-    /// there and `BuildPagingBuffer` maps each allocation's blob at the assigned
+-    /// offset. This allocator never hands out or reclaims offsets below the mark.
+-    reserve: u64,
+-    /// Bump high-water.
+-    next_offset: u64,
+-    /// Coalescing free list (bounded by MAX_WINDOW_RANGES).
+-    free_ranges: Vec<WindowRange>,
++    inner: helios_kmd_logic::window_alloc::WindowAllocator,
+ }
+ 
+ impl WindowAllocator {
+-    /// PASSIVE only: reserves the free list up front so `alloc`/`free` under the
+-    /// device spinlock never allocate.
++    /// PASSIVE only. The free list is sized from `MAX_BLOBS` (every KMD-issued
++    /// range belongs to a blob slot) plus the quarantine, which with the
++    /// logic crate's non-adjacency invariant makes a dropped free impossible.
+     fn new(window_len: u64) -> Self {
+         Self {
+-            window_len,
+-            reserve: 0,
+-            next_offset: 0,
+-            free_ranges: Vec::with_capacity(MAX_WINDOW_RANGES),
++            inner: helios_kmd_logic::window_alloc::WindowAllocator::new(
++                window_len,
++                MAX_BLOBS,
++                MAX_DEFERRED_WINDOW_RANGES,
++            ),
+         }
+     }
+ 
+-    /// True while no offset has been issued and nothing has been freed — the
+-    /// only state in which the reserve may still be set.
+     fn is_pristine(&self) -> bool {
+-        self.next_offset == self.reserve && self.free_ranges.is_empty()
++        self.inner.is_pristine()
++    }
++
++    fn set_reserve(&mut self, len: u64) -> bool {
++        self.inner.set_reserve(len)
++    }
++
++    fn reserve(&self) -> u64 {
++        self.inner.reserve
++    }
++
++    fn window_len(&self) -> u64 {
++        self.inner.window_len
+     }
+ 
+-    /// Bytes currently handed out.
++    /// Bytes currently handed out (deferred ranges included).
+     fn used(&self) -> u64 {
+-        let free: u64 = self.free_ranges.iter().map(|r| r.len).sum();
+-        self.next_offset.saturating_sub(free)
++        self.inner.used()
+     }
+ 
+-    /// Allocate a page-rounded `len`-byte range: reuse a free range if one fits,
+-    /// else bump the high-water mark (bounded by `window_len`).
++    /// Allocate a page-rounded `len`-byte range (first fit, else bump).
+     fn alloc(&mut self, len: u64) -> Result<u64, VirtioError> {
+-        if let Some(idx) = self.free_ranges.iter().position(|r| r.len >= len) {
+-            let offset = self.free_ranges[idx].offset;
+-            if self.free_ranges[idx].len == len {
+-                self.free_ranges.swap_remove(idx);
+-            } else {
+-                self.free_ranges[idx].offset += len;
+-                self.free_ranges[idx].len -= len;
+-            }
+-            return Ok(offset);
+-        }
+-        let offset = self.next_offset;
+-        let end = match offset.checked_add(len) {
+-            Some(e) if e <= self.window_len => e,
+-            _ => {
+-                WINDOW_ALLOC_REJECTS.fetch_add(1, Ordering::Relaxed);
+-                return Err(VirtioError::OutOfMemory);
+-            }
+-        };
+-        self.next_offset = end;
+-        Ok(offset)
++        self.inner.alloc(len).ok_or_else(|| {
++            WINDOW_ALLOC_REJECTS.fetch_add(1, Ordering::Relaxed);
++            VirtioError::OutOfMemory
++        })
+     }
+ 
+-    /// Return a range: drop the high-water mark if it abuts, else coalesce into
+-    /// an adjacent free range, else record a new free range (or silently leak if
+-    /// the bounded free list is full — bring-up acceptable).
++    /// Return a range. VidMm-partition offsets (below the reserve) are
++    /// ignored: VidMm's segment allocator owns them, and every release path
++    /// funnels here, so this one guard keeps them out of the KMD free list.
+     fn free(&mut self, offset: u64, len: u64) {
+-        if len == 0 {
+-            return;
+-        }
+-        // VidMm-partition offsets are owned by VidMm's segment allocator — they
+-        // must never enter the KMD free list (a later KMD-side map would collide
+-        // with a VidMm placement). Every release path funnels here, so this one
+-        // guard covers DestroyAllocation/ReleaseBlob/teardown of VidMm-placed
+-        // blobs uniformly. PRESERVED VERBATIM: it is what keeps VidMm-partition
+-        // offsets out of the KMD free list.
+-        if offset < self.reserve {
+-            return;
+-        }
+-        if offset.checked_add(len) == Some(self.next_offset) {
+-            self.next_offset = offset;
+-            while let Some(idx) = self
+-                .free_ranges
+-                .iter()
+-                .position(|r| r.offset.checked_add(r.len) == Some(self.next_offset))
+-            {
+-                let r = self.free_ranges.swap_remove(idx);
+-                self.next_offset = r.offset;
+-            }
+-            return;
++        Self::count(self.inner.free(offset, len));
++    }
++
++    /// Hold a range back under `resource_id` until
++    /// [`Self::release_deferred`]. A full quarantine leaks the range (counted)
++    /// rather than freeing it under a possibly live user view.
++    fn defer(&mut self, resource_id: u32, offset: u64, len: u64) {
++        use helios_kmd_logic::window_alloc::DeferOutcome;
++        if self.inner.defer(resource_id, offset, len) == DeferOutcome::Leaked {
++            WINDOW_DEFER_LEAKS.fetch_add(1, Ordering::Relaxed);
+         }
+-        for range in &mut self.free_ranges {
+-            if range.offset.checked_add(range.len) == Some(offset) {
+-                range.len += len;
+-                return;
++    }
++
++    fn has_deferred(&self, resource_id: u32) -> bool {
++        self.inner.has_deferred(resource_id)
++    }
++
++    /// Free everything deferred under `resource_id` (idempotent).
++    fn release_deferred(&mut self, resource_id: u32) {
++        self.inner.release_deferred(resource_id, Self::count);
++    }
++
++    fn count(outcome: helios_kmd_logic::window_alloc::FreeOutcome) {
++        use helios_kmd_logic::window_alloc::FreeOutcome;
++        match outcome {
++            FreeOutcome::Freed | FreeOutcome::Ignored => {}
++            FreeOutcome::Dropped => {
++                WINDOW_RANGE_DROPS.fetch_add(1, Ordering::Relaxed);
+             }
+-            if offset.checked_add(len) == Some(range.offset) {
+-                range.offset = offset;
+-                range.len += len;
+-                return;
++            FreeOutcome::Overlap => {
++                WINDOW_FREE_OVERLAPS.fetch_add(1, Ordering::Relaxed);
+             }
+         }
+-        if self.free_ranges.len() < MAX_WINDOW_RANGES {
+-            self.free_ranges.push(WindowRange { offset, len });
+-        } else {
+-            WINDOW_RANGE_DROPS.fetch_add(1, Ordering::Relaxed);
+-        }
+     }
+ }
+ 
+@@ -4177,19 +4150,28 @@ impl VirtioGpu {
+     /// (token-matched), signal sync/fence waiters, and park the entry for a
+     /// PASSIVE reap. The ONLY used-ring consumer (interrupt DPC + opportunistic
+     /// callers under the same spinlock).
+-    pub fn drain_used(&mut self) {
++    ///
++    /// Returns `true` when any popped completion has follow-up work owned by
++    /// `drain_used_and_complete` (WDDM fence retirement, scanout refresh
++    /// promotion, deferred/completed fast binds, or dead present-stream
++    /// discharge). Opportunistic callers outside the DPC must prompt
++    /// `request_wddm_completion_dpc` after releasing `virtio_lock` so a lost or
++    /// delayed INTx cannot leave those completions stranded.
++    pub fn drain_used(&mut self) -> bool {
+         if self.failed {
+-            return;
++            return false;
+         }
++        let mut needs_dpc = false;
++        let mut popped_async_venus = false;
+         loop {
+             let Some(token) = self.control.peek_used() else {
+-                return;
++                break;
+             };
+             let Some(idx) = self.inflight.iter().position(|e| e.token == token) else {
+                 // A completion we do not track: the ring state is corrupt.
+                 DRAIN_BAD_TOKEN.fetch_add(1, Ordering::Relaxed);
+                 self.latch_failed_and_fail_inflight();
+-                return;
++                break;
+             };
+             // Rebuild the spans through the SAME producer `add` used, so the
+             // two lists cannot drift. The result is copied out so no borrow of
+@@ -4207,7 +4189,7 @@ impl VirtioGpu {
+             let Some((reads, count, resp)) = spans else {
+                 DRAIN_BAD_TOKEN.fetch_add(1, Ordering::Relaxed);
+                 self.latch_failed_and_fail_inflight();
+-                return;
++                break;
+             };
+             // SAFETY: exactly the spans `add` was called with; the entry still
+             // owns both buffers.
+@@ -4218,7 +4200,7 @@ impl VirtioGpu {
+             };
+             if popped.is_err() {
+                 self.latch_failed_and_fail_inflight();
+-                return;
++                break;
+             }
+             self.control_space_epoch = self.control_space_epoch.wrapping_add(1);
+             let mut entry = self.inflight.swap_remove(idx);
+@@ -4269,6 +4251,7 @@ impl VirtioGpu {
+                                     stride: request.stride,
+                                     offset: request.offset,
+                                 });
++                                needs_dpc = true;
+                             }
+                         }
+                     } else if let Some(bind) = scanout_bind {
+@@ -4279,6 +4262,7 @@ impl VirtioGpu {
+                             let terminal = self.complete_publication_set(request, bind.seq, false);
+                             debug_assert!(terminal, "sync SET error mismatched transaction");
+                             self.fast_bind.fast_failure_wake = Some(request);
++                            needs_dpc = true;
+                         }
+                     }
+                     if let Some(block) = waiter {
+@@ -4339,6 +4323,7 @@ impl VirtioGpu {
+                     // the values; `drain_used_and_complete` applies them one
+                     // frame up, with no transport lock held.
+                     let set_ok = resp_is_ok(resp_type);
++                    needs_dpc = true;
+                     crate::ddi::scanout_timeline::note(
+                         crate::ddi::scanout_timeline::kind::FAST_SET_COMPLETE,
+                         if set_ok {
+@@ -4486,6 +4471,7 @@ impl VirtioGpu {
+                     windowed_blt,
+                     present_buffer_write,
+                 } => {
++                    popped_async_venus = true;
+                     ASYNC_COMPLETE_COUNT.fetch_add(1, Ordering::Relaxed);
+                     if ring_idx != 0 {
+                         RING_COMPLETE_COUNT.fetch_add(1, Ordering::Relaxed);
+@@ -4644,6 +4630,13 @@ impl VirtioGpu {
+                 core::mem::forget(entry);
+             }
+         }
++        needs_dpc
++            || (popped_async_venus
++                && (!self.wddm_pending.is_empty()
++                    || self.scanout_refresh.earliest().is_some()
++                    || self.fast_bind.deferred_earliest.is_some()
++                    || self.fast_bind.deferred_latest.is_some()
++                    || self.fast_bind.deferred_worker.is_some()))
+     }
+ 
+     /// Number of completed entries awaiting a PASSIVE reap.
+@@ -6205,6 +6198,19 @@ impl VirtioGpu {
+         }
+     }
+ 
++    /// Cheap superset test for `take_ready_windowed_blt` / `take_windowed_blt_mirror`:
++    /// false only when neither can return work. Lets the HPD worker skip the
++    /// scanout-lifecycle and venus mutexes on wakeups that carry no WindowedBlt
++    /// edge, so a long venus holder cannot delay the scanout refresh behind it.
++    pub fn windowed_blt_may_have_work(&self) -> bool {
++        !self.windowed_blt.ready.is_empty()
++            || self
++                .windowed_blt
++                .pending
++                .iter()
++                .any(|request| request.mirror_ready && !request.mirror_claimed)
++    }
++
+     /// Worker-side selection. Both scheduler admission and the exact producer
+     /// boundary are mandatory; a retired producer without residency admission
+     /// remains inert in `pending`.
+diff --git a/kmd_render/src/virtio/gpu/resource_tables.rs b/kmd_render/src/virtio/gpu/resource_tables.rs
+index cf88b9d..537ab4a 100644
+--- a/kmd_render/src/virtio/gpu/resource_tables.rs
++++ b/kmd_render/src/virtio/gpu/resource_tables.rs
+@@ -380,6 +380,22 @@ impl VirtioGpu {
+         self.window.free(offset, len);
+     }
+ 
++    /// Park a destroyed blob's window range under its resource id instead of
++    /// freeing it (see `ctrl::retire_window_range`).
++    pub fn defer_window_range_pub(&mut self, resource_id: u32, offset: u64, len: u64) {
++        self.window.defer(resource_id, offset, len);
++    }
++
++    /// Whether a range is parked under `resource_id`.
++    pub fn has_deferred_window_pub(&self, resource_id: u32) -> bool {
++        self.window.has_deferred(resource_id)
++    }
++
++    /// Free every range parked under `resource_id` (idempotent).
++    pub fn release_deferred_window_pub(&mut self, resource_id: u32) {
++        self.window.release_deferred(resource_id);
++    }
++
+     /// Install the VidMm reserve: the first `len` bytes of the host-visible
+     /// window belong to the CPU-visible BAR memory segment, so the KMD offset
+     /// allocator starts past them and freed ranges inside them are never
+@@ -397,9 +413,7 @@ impl VirtioGpu {
+             WINDOW_RECONFIG_REFUSED.fetch_add(1, Ordering::Relaxed);
+             return false;
+         }
+-        self.window.reserve = len;
+-        self.window.next_offset = len;
+-        true
++        self.window.set_reserve(len)
+     }
+ 
+     /// Begin a fixed-offset (re)map of a blob at the VidMm-assigned window
+@@ -436,7 +450,7 @@ impl VirtioGpu {
+         if offset % BLOB_PAGE != 0
+             || offset
+                 .checked_add(map_len)
+-                .map_or(true, |e| e > self.window.reserve)
++                .map_or(true, |e| e > self.window.reserve())
+         {
+             return BlobRemapBegin::Failed(VirtioError::DeviceError);
+         }
+@@ -481,7 +495,7 @@ impl VirtioGpu {
+         for s in self.blobs.iter() {
+             if s.mapped
+                 && s.resource_id != keep_resource_id
+-                && s.map_offset < self.window.reserve
++                && s.map_offset < self.window.reserve()
+                 && s.map_offset < end
+                 && s.map_offset.saturating_add(s.map_len) > offset
+             {
+@@ -592,7 +606,7 @@ impl VirtioGpu {
+             resources_live: self.resources.len() as u32,
+             contexts_live: self.contexts.len() as u32,
+             window_used: self.window.used(),
+-            window_len: self.window.window_len,
++            window_len: self.window.window_len(),
+         }
+     }
+ 
+diff --git a/kmd_render/src/virtio/venus/present.rs b/kmd_render/src/virtio/venus/present.rs
+index 1232a38..7822cfa 100644
+--- a/kmd_render/src/virtio/venus/present.rs
++++ b/kmd_render/src/virtio/venus/present.rs
+@@ -1406,11 +1406,16 @@ impl VenusClient {
+             return Ok(());
+         }
+ 
+-        // Validate completion of every outer ring-1 fence before destroying any
+-        // baked command object. On failure, retain the complete cache for Venus
+-        // context teardown rather than partially freeing live objects.
++        // Validate completion of every outer ring-1 fence that touches this
++        // resource before destroying any baked command object. Waiting on
++        // unrelated cached blits holds both `scanout_mutex` and `venus_mutex`
++        // across up to 5 s per unrelated fence, stalling the HPD worker. On
++        // failure, retain the complete cache for Venus context teardown rather
++        // than partially freeing live objects.
+         for blt in &self.present_blits {
+-            if blt.last_wire_fence_id != 0 {
++            let touches =
++                blt.source_resource_id == resource_id || blt.destination_resource_id == resource_id;
++            if touches && blt.last_wire_fence_id != 0 {
+                 match ctrl::wait_fence(
+                     self.passive(),
+                     adapter,
+diff --git a/tools/kmd-gate-surface.ps1 b/tools/kmd-gate-surface.ps1
+index ad6bb36..734267f 100644
+--- a/tools/kmd-gate-surface.ps1
++++ b/tools/kmd-gate-surface.ps1
+@@ -31,7 +31,7 @@ param(
+         # T4a
+         'VnEncOvf', 'VnRingFt', 'VnRingWd', 'VnRingSz', 'VnMtDown', 'CpNoDrn',
+         'PBTdErr', 'CtNotOurs', 'ChSzMm', 'ChSzPv', 'MapDup',
+-        'PciCapOob', 'WnRcf',
++        'PciCapOob', 'WnRcf', 'WnDrop', 'WnOvl', 'WnDfL',
+         # Invalid snapshot release-status queries (normal busy replies are not failures).
+         'SnQrF',
+         # R614. Packed (count << 8) | last_irql, so ANY nonzero value means a
