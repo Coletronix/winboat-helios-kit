@@ -97,20 +97,21 @@ index a4b96abc..3affc1c2 100644
      void Log_va(CDebug::Level level, const char *function, int line, const wchar_t *fmt, va_list args);
      void Log(CDebug::Level level, const char *function, int line, const wchar_t *fmt, ...);
 diff --git a/idd/LGIdd/CIndirectDeviceContext.cpp b/idd/LGIdd/CIndirectDeviceContext.cpp
-index 4a34c0b7..fb86cd4c 100644
+index 4a34c0b7..24ba8c20 100644
 --- a/idd/LGIdd/CIndirectDeviceContext.cpp
 +++ b/idd/LGIdd/CIndirectDeviceContext.cpp
-@@ -77,6 +77,9 @@ static const ULONGLONG FIRSTFRAME_TIMEOUT_MS = 10000;
+@@ -77,6 +77,10 @@ static const ULONGLONG FIRSTFRAME_TIMEOUT_MS = 10000;
  static const ULONGLONG REPLUG_SETTLE_MS     = 1000;
  static const ULONGLONG DEVICEINIT_TIMEOUT_MS = 45000;
  static const ULONGLONG MIDSTREAM_STALL_MS   = 45000;
 +/* how long a swapchain loss seen by the processor waits for the OS's own
-+ * Unassign/AssignSwapChain before it escalates to a monitor replug */
-+static const ULONGLONG SWAPCHAIN_LOSS_GRACE_MS = 2000;
++ * Unassign/AssignSwapChain before it escalates to a monitor replug (a console
++ * disconnect took 1.4 s to unassign on the test VM) */
++static const ULONGLONG SWAPCHAIN_LOSS_GRACE_MS = 5000;
  static const LONG      OFFER_BACKOFF_MAX_SHIFT = 3;
  
  void CIndirectDeviceContext::EnterState(MonitorState s)
-@@ -650,7 +653,8 @@ void CIndirectDeviceContext::OnAssignSwapChain()
+@@ -650,7 +654,8 @@ void CIndirectDeviceContext::OnAssignSwapChain()
  {
    InterlockedExchange(&m_recoverModeUpdateSwapChain, 0);
    /* a fresh assignment supersedes any queued replug */
@@ -120,7 +121,7 @@ index 4a34c0b7..fb86cd4c 100644
  
    EnterCriticalSection(&m_stateLock);
    InterlockedExchange(&m_firstFrameSeen, 0);
-@@ -668,7 +672,8 @@ void CIndirectDeviceContext::OnAssignSwapChain()
+@@ -668,7 +673,8 @@ void CIndirectDeviceContext::OnAssignSwapChain()
  
  void CIndirectDeviceContext::OnUnassignedSwapChain()
  {
@@ -130,7 +131,7 @@ index 4a34c0b7..fb86cd4c 100644
    InterlockedExchange(&m_recoverModeUpdateSwapChain, 0);
    InterlockedExchange(&m_unassignSeen, 1);
  
-@@ -721,10 +726,15 @@ void CIndirectDeviceContext::NotifyFrameReleased()
+@@ -721,10 +727,15 @@ void CIndirectDeviceContext::NotifyFrameReleased()
  
  void CIndirectDeviceContext::NotifySwapChainSelfExit()
  {
@@ -147,7 +148,7 @@ index 4a34c0b7..fb86cd4c 100644
  }
  
  void CIndirectDeviceContext::AssignCallbackEnter()
-@@ -775,10 +785,23 @@ void CIndirectDeviceContext::OnSwapChainDeviceLost()
+@@ -775,10 +786,23 @@ void CIndirectDeviceContext::OnSwapChainDeviceLost()
    // IddCx/DXGI can report DXGI_ERROR_ACCESS_LOST when the swapchain's keyed
    // mutex is abandoned. Queue a monitor replug from the LGMP timer instead of
    // tearing down IddCx objects from the swapchain worker thread.
@@ -172,7 +173,7 @@ index 4a34c0b7..fb86cd4c 100644
  }
  
  static inline void FillSignalInfo(DISPLAYCONFIG_VIDEO_SIGNAL_INFO & mode, DWORD width, DWORD height, DWORD vsync, bool monitorMode)
-@@ -1231,7 +1254,9 @@ void CIndirectDeviceContext::ProcessLGMP(bool allowReplug)
+@@ -1231,7 +1255,9 @@ void CIndirectDeviceContext::ProcessLGMP(bool allowReplug)
    if (!m_lgmp)
      return;
  
