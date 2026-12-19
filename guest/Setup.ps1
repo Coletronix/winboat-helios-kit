@@ -278,8 +278,11 @@ function Remove-StaleHeliosRuntimes {
     # and by the second pass install-state.json already names the new folder, so the old
     # Vulkan/OpenCL registrations stay and every program sees the GPU twice. Remove the
     # registrations and runtime folders of any Helios package other than the installed one.
-    try { $state = Get-Content -LiteralPath (Join-Path $env:ProgramData 'Helios\install-state.json') -Raw | ConvertFrom-Json } catch { return }
-    if (-not [string]$state.installRoot) { return }
+    # Returns whether a registration was removed: programs started before that (dwm among
+    # them) have both runtimes loaded, and dwm then fails every present until it restarts.
+    $removed = $false
+    try { $state = Get-Content -LiteralPath (Join-Path $env:ProgramData 'Helios\install-state.json') -Raw | ConvertFrom-Json } catch { return $false }
+    if (-not [string]$state.installRoot) { return $false }
     $current = [IO.Path]::GetFullPath([string]$state.installRoot).TrimEnd('\')
     $base = Join-Path $env:ProgramFiles 'Helios'
     foreach ($key in 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers', 'HKLM:\SOFTWARE\WOW6432Node\Khronos\Vulkan\Drivers',
@@ -291,6 +294,7 @@ function Remove-StaleHeliosRuntimes {
                 -not $name.StartsWith("$current\", [StringComparison]::OrdinalIgnoreCase)) {
                 Remove-ItemProperty -LiteralPath $key -Name $name
                 Log "Removed the old Helios registration $name"
+                $removed = $true
             }
         }
     }
@@ -299,10 +303,12 @@ function Remove-StaleHeliosRuntimes {
         try { Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop; Log "Removed the old Helios runtime $($dir.FullName)" }
         catch { Log "The old Helios runtime $($dir.FullName) is still in use; it is no longer registered and can be deleted later." }
     }
+    return $removed
 }
 
 function Finish-Setup {
-    try { Remove-StaleHeliosRuntimes } catch { Log "Could not clean up old Helios runtimes: $($_.Exception.Message)" }
+    $stale = $false
+    try { $stale = Remove-StaleHeliosRuntimes } catch { Log "Could not clean up old Helios runtimes: $($_.Exception.Message)" }
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Set-Content -LiteralPath (Join-Path $Root 'done.txt') -Value (Get-Date -Format o)
     Remove-Item -LiteralPath (Join-Path $Root 'restarts.txt') -ErrorAction SilentlyContinue
@@ -312,6 +318,11 @@ function Finish-Setup {
     # Tell the Linux side (install.sh waits for this file).
     Write-LinuxFile 'DoneFile' (Get-Date -Format o)
     Log 'All done. Back on Linux, the installer finishes by itself (or run ./install.sh finish).'
+    if ($stale) {
+        Log 'Restarting Windows in 1 minute so that every program uses only the updated GPU driver.'
+        & shutdown.exe /r /t 60 /c 'WinBoat Helios: restarting in 1 minute to finish the driver update.'
+        $script:RestartScheduled = $true
+    }
 }
 
 function Register-ResumeTask {
@@ -461,7 +472,7 @@ if ($st -and $st.status -eq 'finished') {
     Log 'Installing Looking Glass.'
     Install-LookingGlass
     Finish-Setup
-    if ($restart) {
+    if ($restart -and -not $script:RestartScheduled) {
         Log 'Restarting Windows to finish the driver update.'
         & shutdown.exe /r /t 60 /c 'WinBoat Helios: restarting in 1 minute to finish the driver update.'
     }
