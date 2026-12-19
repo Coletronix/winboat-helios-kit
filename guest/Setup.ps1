@@ -207,23 +207,46 @@ function Install-LookingGlass {
         throw ("the IVSHMEM driver did not install (device status: {0}); see the pnputil output above" -f (($iv | ForEach-Object { $_.Status }) -join ', '))
     }
 
-    Log 'Installing the Looking Glass display driver'
-    if (Test-Path -LiteralPath (Join-Path $LgDir 'LGIddInstall.exe')) {
-        Invoke-Native { & sc.exe stop LGIddHelper } | Out-Null
-        Start-Sleep -Seconds 2
-        $out = Invoke-Native { & (Join-Path $LgDir 'LGIddInstall.exe') uninstall }
-        Log ("Removed the previous Looking Glass display driver: " + $out.Trim())
+    # Reinstalling restarts the display driver under the signed-in desktop, and right after a
+    # reinstall its host process has crashed repeatedly in IddCx until the next restart. So when
+    # an update ships the same Looking Glass files and the display device is working, keep it.
+    $lgSame = $false
+    $lgDev = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -contains 'Root\LGIdd' }
+    # The driver reads its modes when it starts, so a resolution change still needs the reinstall.
+    $lgMode = (Get-ItemProperty 'HKLM:\SOFTWARE\LookingGlass\IDD' -Name ExtraMode -ErrorAction SilentlyContinue).ExtraMode
+    if (($lgDev | Where-Object { $_.Status -eq 'OK' }) -and (Get-Service LGIddHelper -ErrorAction SilentlyContinue) -and
+        $lgMode -eq "$(Get-Resolution)@60*") {
+        $lgSame = $true
+        foreach ($f in Get-ChildItem -File (Join-Path $Prebuilt 'LookingGlass')) {
+            $dst = Join-Path $LgDir $f.Name
+            if (-not (Test-Path -LiteralPath $dst) -or
+                (Get-FileHash -LiteralPath $f.FullName).Hash -ne (Get-FileHash -LiteralPath $dst).Hash) {
+                $lgSame = $false; break
+            }
+        }
     }
-    New-Item -ItemType Directory -Force $LgDir | Out-Null
-    Copy-Item -Force (Join-Path $Prebuilt 'LookingGlass\*') $LgDir -Exclude 'ivshmem'
 
-    # The driver is test-signed with the certificate in its catalog: trust it.
-    $sig = Get-AuthenticodeSignature (Join-Path $LgDir 'lgidd.cat')
-    if (-not $sig.SignerCertificate) { throw 'lgidd.cat has no signer certificate' }
-    $cer = Join-Path $Root 'looking-glass-idd.cer'
-    [IO.File]::WriteAllBytes($cer, $sig.SignerCertificate.Export('Cert'))
-    foreach ($store in 'Root', 'TrustedPublisher') {
-        Import-Certificate -FilePath $cer -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+    if ($lgSame) {
+        Log 'The Looking Glass display driver is already installed and unchanged; keeping it'
+    } else {
+        Log 'Installing the Looking Glass display driver'
+        if (Test-Path -LiteralPath (Join-Path $LgDir 'LGIddInstall.exe')) {
+            Invoke-Native { & sc.exe stop LGIddHelper } | Out-Null
+            Start-Sleep -Seconds 2
+            $out = Invoke-Native { & (Join-Path $LgDir 'LGIddInstall.exe') uninstall }
+            Log ("Removed the previous Looking Glass display driver: " + $out.Trim())
+        }
+        New-Item -ItemType Directory -Force $LgDir | Out-Null
+        Copy-Item -Force (Join-Path $Prebuilt 'LookingGlass\*') $LgDir -Exclude 'ivshmem'
+
+        # The driver is test-signed with the certificate in its catalog: trust it.
+        $sig = Get-AuthenticodeSignature (Join-Path $LgDir 'lgidd.cat')
+        if (-not $sig.SignerCertificate) { throw 'lgidd.cat has no signer certificate' }
+        $cer = Join-Path $Root 'looking-glass-idd.cer'
+        [IO.File]::WriteAllBytes($cer, $sig.SignerCertificate.Export('Cert'))
+        foreach ($store in 'Root', 'TrustedPublisher') {
+            Import-Certificate -FilePath $cer -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+        }
     }
 
     $res = Get-Resolution
@@ -238,6 +261,7 @@ function Install-LookingGlass {
     # LGIddInstall can fail without printing anything (it used to crash while scanning
     # devices), so check its exit code and that the device exists; retry once.
     foreach ($attempt in 1, 2) {
+        if ($lgSame) { $dev = $lgDev; break }
         Push-Location $LgDir
         try { $out = Invoke-Native { & .\LGIddInstall.exe install }; $code = $LASTEXITCODE } finally { Pop-Location }
         Log ("LGIddInstall exit code {0}: {1}" -f $code, $out.Trim())
