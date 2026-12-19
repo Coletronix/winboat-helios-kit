@@ -301,7 +301,19 @@ function Remove-StaleHeliosRuntimes {
     foreach ($dir in @(Get-ChildItem -LiteralPath $base -Directory -Filter 'helios-*' -ErrorAction SilentlyContinue)) {
         if ($dir.FullName.TrimEnd('\') -ieq $current) { continue }
         try { Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop; Log "Removed the old Helios runtime $($dir.FullName)" }
-        catch { Log "The old Helios runtime $($dir.FullName) is still in use; it is no longer registered and can be deleted later." }
+        catch {
+            # Loaded by programs started before the cleanup: delete it during the next restart.
+            if (-not ('WinBoatHelios.PendingDelete' -as [type])) {
+                Add-Type -Namespace WinBoatHelios -Name PendingDelete -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern bool MoveFileEx(string existing, string replacement, int flags);
+'@
+            }
+            $left = @(Get-ChildItem -LiteralPath $dir.FullName -Recurse -Force -ErrorAction SilentlyContinue |
+                Sort-Object { $_.FullName.Length } -Descending) + @($dir)
+            $queued = @($left | Where-Object { [WinBoatHelios.PendingDelete]::MoveFileEx($_.FullName, [NullString]::Value, 4) }).Count
+            Log "The old Helios runtime $($dir.FullName) is still in use; $queued of $($left.Count) entries will be deleted at the next restart."
+        }
     }
     return $removed
 }
