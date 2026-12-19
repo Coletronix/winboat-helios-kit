@@ -380,7 +380,14 @@ if ($st -and $st.status -eq 'finished') {
         if ($old -ne $id) {
             # An earlier version of the kit installed it: update it in place. (Without
             # --automatic, HeliosSetup re-applies over the existing install.)
-            Log "Updating the Helios driver from kit build $old to $id (the screen may flash)..."
+            # Replacing the driver crashes programs that use the GPU (the old driver's memory
+            # goes away under them), so give the user a moment to save their work.
+            Write-Host ''
+            Write-Host 'The Helios GPU driver is about to be updated. Programs that use the GPU (browsers,' -ForegroundColor Yellow
+            Write-Host 'games, Paint, ...) will close without saving: save your work and close them now.' -ForegroundColor Yellow
+            Write-Host 'Continuing in 60 seconds (or press Ctrl+C to stop).' -ForegroundColor Yellow
+            Start-Sleep -Seconds 60
+            Log "Updating the Helios driver from kit build $old to $id (the screen goes black for a moment)..."
             $heliosLog = Join-Path $Root 'helios-setup.log'
             $p = Start-Process -FilePath (Join-Path $Prebuilt 'HeliosSetup.exe') -ArgumentList '--silent', '--log', "`"$heliosLog`"" -Wait -PassThru
             Log "HeliosSetup.exe exit code $($p.ExitCode)"
