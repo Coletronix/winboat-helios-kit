@@ -74,7 +74,6 @@ static bool g_disabled;
 static UINT g_maxLatency;
 static double g_fpsCap;  // FLIPSHIM_FPSCAP=F: sleep+spin limiter in Present (0 = off)  // FLIPSHIM_MAXLATENCY=N: IDXGIDevice1::SetMaximumFrameLatency(N) on upgrade (0 = leave)
 static SRWLOCK g_lock = SRWLOCK_INIT;
-static bool g_patched;
 
 typedef HRESULT(WINAPI* PFN_CF)(REFIID, void**);
 typedef HRESULT(WINAPI* PFN_CF2)(UINT, REFIID, void**);
@@ -228,7 +227,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* sc, UINT sync, UIN
 }
 
 static void hookSwapChain(void* sc) {
-  if (!sc) return;
+  if (!sc || g_disabled) return;
   AcquireSRWLockExclusive(&g_lock);
   void** vtbl = *(void***)sc;
   if (vtbl[13] != (void*)Hook_ResizeBuffers) patchSlot(vtbl, 13, (void*)Hook_ResizeBuffers, (void**)&g_origRB);
@@ -237,22 +236,40 @@ static void hookSwapChain(void* sc) {
 }
 
 static void patchSlot(void** vtbl, int idx, void* hook, void** orig) {
-  if (vtbl[idx] == hook) return;
+  void* cur = vtbl[idx];
+  if (cur == hook) return;
+  // One saved original per slot: a second class with a different implementation
+  // (a debug factory, an overlay's wrapper) would make the hook call the wrong
+  // class's method, so leave that vtable alone.
+  if (*orig && *orig != cur) {
+    logf("not patching vtbl %p[%d]: another class is already patched\n", (void*)vtbl, idx);
+    return;
+  }
   DWORD old;
   if (!VirtualProtect(&vtbl[idx], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) return;
-  *orig = vtbl[idx]; vtbl[idx] = hook;
+  // Other threads may call through this vtable right now: the original must be
+  // visible before the hook that reads it (interlocked = full barrier).
+  InterlockedExchangePointer(orig, cur);
+  InterlockedExchangePointer(&vtbl[idx], hook);
   VirtualProtect(&vtbl[idx], sizeof(void*), old, &old);
 }
 
 // Every DXGI factory class shares a vtable; patch the slots once. A factory
 // returned later of a different class (unlikely) is patched on its own creation.
 static void patchFactory(void* f) {
-  if (!f) return;
+  // Disabled means hands off: don't touch dxgi.dll's vtables at all.
+  if (!f || g_disabled) return;
   AcquireSRWLockExclusive(&g_lock);
-  void** vtbl = *(void***)f;
-  if (vtbl[10] != (void*)Hook_CreateSwapChain) {
-    patchSlot(vtbl, 10, (void*)Hook_CreateSwapChain, (void**)&g_origCSC);
-    logf("patched IDXGIFactory::CreateSwapChain (vtbl %p)\n", (void*)vtbl);
+  // The caller may have asked for any interface (IUnknown, a tear-off): slot 10 is
+  // CreateSwapChain only in an IDXGIFactory vtable.
+  IDXGIFactory* f1 = nullptr;
+  if (SUCCEEDED(((IUnknown*)f)->QueryInterface(__uuidof(IDXGIFactory), (void**)&f1)) && f1) {
+    void** vtbl = *(void***)f1;
+    if (vtbl[10] != (void*)Hook_CreateSwapChain) {
+      patchSlot(vtbl, 10, (void*)Hook_CreateSwapChain, (void**)&g_origCSC);
+      logf("patched IDXGIFactory::CreateSwapChain (vtbl %p)\n", (void*)vtbl);
+    }
+    f1->Release();
   }
   IDXGIFactory2* f2 = nullptr;
   if (SUCCEEDED(((IUnknown*)f)->QueryInterface(__uuidof(IDXGIFactory2), (void**)&f2)) && f2) {
@@ -260,27 +277,26 @@ static void patchFactory(void* f) {
     if (v2[15] != (void*)Hook_CreateSwapChainForHwnd) patchSlot(v2, 15, (void*)Hook_CreateSwapChainForHwnd, (void**)&g_origCSCH);
     f2->Release();
   }
-  g_patched = true;
   ReleaseSRWLockExclusive(&g_lock);
 }
 
 extern "C" HRESULT WINAPI Shim_CreateDXGIFactory(REFIID riid, void** pp) {
   init();
-  auto fn = (PFN_CF)GetProcAddress(g_real, "CreateDXGIFactory");
+  auto fn = g_real ? (PFN_CF)GetProcAddress(g_real, "CreateDXGIFactory") : nullptr;
   HRESULT hr = fn ? fn(riid, pp) : E_FAIL;
   if (SUCCEEDED(hr) && pp) patchFactory(*pp);
   return hr;
 }
 extern "C" HRESULT WINAPI Shim_CreateDXGIFactory1(REFIID riid, void** pp) {
   init();
-  auto fn = (PFN_CF)GetProcAddress(g_real, "CreateDXGIFactory1");
+  auto fn = g_real ? (PFN_CF)GetProcAddress(g_real, "CreateDXGIFactory1") : nullptr;
   HRESULT hr = fn ? fn(riid, pp) : E_FAIL;
   if (SUCCEEDED(hr) && pp) patchFactory(*pp);
   return hr;
 }
 extern "C" HRESULT WINAPI Shim_CreateDXGIFactory2(UINT flags, REFIID riid, void** pp) {
   init();
-  auto fn = (PFN_CF2)GetProcAddress(g_real, "CreateDXGIFactory2");
+  auto fn = g_real ? (PFN_CF2)GetProcAddress(g_real, "CreateDXGIFactory2") : nullptr;
   HRESULT hr = fn ? fn(flags, riid, pp) : E_FAIL;
   if (SUCCEEDED(hr) && pp) patchFactory(*pp);
   return hr;
