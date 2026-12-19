@@ -125,7 +125,7 @@ index 4dc81e7..4d544bf 100644
  
      Rc<sync::Fence>         m_stagingBufferFence;
 diff --git a/src/d3d11/d3d11_swapchain.cpp b/src/d3d11/d3d11_swapchain.cpp
-index cbcc3c6..e543dff 100644
+index cbcc3c6..80fa30c 100644
 --- a/src/d3d11/d3d11_swapchain.cpp
 +++ b/src/d3d11/d3d11_swapchain.cpp
 @@ -628,7 +628,22 @@ namespace dxvk {
@@ -226,6 +226,86 @@ index d900c02..837975e 100644
    }
  
  
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 61dad44..f1cda64 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -718,7 +718,7 @@ namespace dxvk {
+       // wait here wedges the calling thread for the life of the process
+       // (2026-07-05: dwm compositor stuck in Map for 25+ minutes). Mapped
+       // contents are undefined on a lost device anyway.
+-      m_submissionQueue.synchronizeUntil([this, &resource, access, &reportedStuck] {
++      m_submissionQueue.synchronizeUntilPolled([this, &resource, access, &reportedStuck, t0] {
+         if (!resource.isInUse(access)
+          || getDeviceStatus() != VK_SUCCESS)
+           return true;
+@@ -729,6 +729,13 @@ namespace dxvk {
+         // and the reference must be held by a command list that has not been
+         // submitted.
+         //
++        // A drained queue on its own proves nothing: the D3D11 immediate
++        // context hands its flush to the CS thread, so a Map that waits here
++        // right after ExecuteFlush routinely sees an empty queue for the few
++        // microseconds before the CS thread submits. The Looking Glass IDD
++        // (D3D11 readback every frame) logged this once per frame, ~550 MB
++        // a day. So only a wait that is still drained after a second counts.
++        //
+         // Whether that is terminal depends on who else can submit it:
+         //  - single-threaded caller  -> terminal. ROADMAP WS1 defect 0w: the
+         //    Start menu's XAML thread parked here forever inside
+@@ -736,32 +743,34 @@ namespace dxvk {
+         //    could have submitted the holding list was the blocked one.
+         //    Diagnosed only by minidumping the process and decoding
+         //    m_useCount by hand; this line makes the next one say so itself.
+-        //  - multi-threaded caller   -> often transient. dwm trips this once
+-        //    per start and recovers, because another of its threads submits
+-        //    the list and releases the reference.
+-        // So this is a loud warning, NOT a proof of deadlock. A repeating or
+-        // never-cleared occurrence is the one that matters.
++        //  - multi-threaded caller   -> may still recover if another thread
++        //    submits the list and releases the reference.
+         //
+         // Deliberately does NOT change behaviour — bounding the wait would
+         // return with the reference still held and hand the caller a resource
+         // whose pending work never completed. The fix belongs at the site that
+         // holds the reference.
+-        if (m_submissionQueue.isDrainedLocked() && !reportedStuck) {
+-          reportedStuck = true;
+-
+-          Logger::err(str::format(
+-            "DxvkDevice: waitForResource STALLED: resource ", &resource,
+-            " still in use (read=", resource.isInUse(DxvkAccess::Read),
+-            " write=", resource.isInUse(DxvkAccess::Write),
+-            " trackId=", resource.getTrackId(),
+-            ") with the submission queue fully drained. Nothing pending can release "
+-            "it; unless another thread submits the command list holding it, this "
+-            "wait cannot return. occurrences=",
+-            s_unsatisfiableWaits.fetch_add(1u) + 1u));
++        if (!reportedStuck && m_submissionQueue.isDrainedLocked()) {
++          auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
++            dxvk::high_resolution_clock::now() - t0);
++
++          if (waited.count() >= 1000) {
++            reportedStuck = true;
++
++            Logger::err(str::format(
++              "DxvkDevice: waitForResource STALLED: resource ", &resource,
++              " still in use (read=", resource.isInUse(DxvkAccess::Read),
++              " write=", resource.isInUse(DxvkAccess::Write),
++              " trackId=", resource.getTrackId(),
++              ") after ", waited.count(), " ms with the submission queue fully "
++              "drained. Nothing pending can release it; unless another thread "
++              "submits the command list holding it, this wait cannot return. "
++              "occurrences=", s_unsatisfiableWaits.fetch_add(1u) + 1u));
++          }
+         }
+ 
+         return false;
+-      });
++      }, std::chrono::milliseconds(250));
+ 
+       if (resource.isInUse(access))
+         Logger::warn("DxvkDevice: waitForResource aborted: device lost with resource still in use");
 diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
 index e174bc4..0e5eb92 100644
 --- a/src/dxvk/dxvk_memory.cpp
@@ -465,7 +545,7 @@ index 47dadaf..3716e23 100644
              VkMemoryPropertyFlags properties);
  
 diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
-index 57f2289..f776b8d 100644
+index 57f2289..4961dca 100644
 --- a/src/dxvk/dxvk_queue.cpp
 +++ b/src/dxvk/dxvk_queue.cpp
 @@ -3,6 +3,16 @@
@@ -519,6 +599,32 @@ index 57f2289..f776b8d 100644
  
            if (entry.latency.tracker && status == VK_SUCCESS)
              entry.latency.tracker->notifyGpuExecutionEnd(entry.latency.frameId);
+diff --git a/src/dxvk/dxvk_queue.h b/src/dxvk/dxvk_queue.h
+index 3445c63..0530c05 100644
+--- a/src/dxvk/dxvk_queue.h
++++ b/src/dxvk/dxvk_queue.h
+@@ -187,6 +187,21 @@ namespace dxvk {
+       m_finishCond.wait(lock, pred);
+     }
+ 
++    /**
++     * \brief Like \ref synchronizeUntil, but re-evaluates the predicate
++     *   at least every \p slice even without a queue notification
++     *
++     * HELIOS. For predicates that must notice how long they have been
++     * waiting (a wait nothing will ever signal again never re-runs a
++     * predicate passed to \ref synchronizeUntil).
++     */
++    template<typename Pred, typename Rep, typename Period>
++    void synchronizeUntilPolled(const Pred& pred, std::chrono::duration<Rep, Period> slice) {
++      std::unique_lock<dxvk::mutex> lock(m_mutex);
++      while (!pred())
++        m_finishCond.wait_for(lock, slice);
++    }
++
+     /**
+      * \brief Whether both submission stages are empty
+      *
 diff --git a/src/vulkan/vulkan_loader.cpp b/src/vulkan/vulkan_loader.cpp
 index f9d1e98..ac10166 100644
 --- a/src/vulkan/vulkan_loader.cpp
