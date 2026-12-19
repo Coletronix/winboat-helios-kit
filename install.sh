@@ -450,10 +450,14 @@ cmd_install() {
     [ "$RES_GIVEN" = 1 ] && warn "--resolution only takes effect during the Windows part; change it in Windows' display settings instead"
     recreate "new settings"
     stage_guest nopassword
-    if [ -z "$GUEST_PREBUILT" ]; then
-      # No saved Windows build for this kit version: Windows still has the old drivers.
-      info "To update the Windows drivers to this kit version too, run this in Windows (Win+R)"
-      info "after saving your work:  $(guest_unc)\\Setup.cmd"
+    # The Windows drivers are not touched by a re-run, whether or not a build for this kit
+    # version exists; Setup.cmd updates them (it does nothing to them if they are current).
+    info "To update the Windows drivers to this kit version too, run this in Windows (Win+R)"
+    info "after saving your work:  $(guest_unc)\\Setup.cmd"
+    if [ -n "$GUEST_PREBUILT" ]; then
+      info "(a ready Windows build is included, so that takes about 10 minutes and restarts Windows)"
+    else
+      info "(Windows builds the new drivers first, which takes a while)"
     fi
     cmd_finish
     return
