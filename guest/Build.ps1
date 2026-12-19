@@ -69,6 +69,11 @@ function Get-Checkout([string]$Url, [string]$Ref, [string]$Destination) {
     Invoke-Checked git @('-C', $Destination, 'fetch', '-q', '--depth', '1', 'origin', $Ref)
     # --force drops earlier local patches, so they apply cleanly again.
     Invoke-Checked git @('-C', $Destination, 'checkout', '-q', '--force', '--detach', 'FETCH_HEAD')
+    # A file an earlier patch added stays behind untracked, and the patch then
+    # refuses to apply again ("already exists in working directory"). -fd
+    # without -x keeps ignored build output; without -ff it keeps nested
+    # checkouts (DXVK, vkd3d-proton inside the Helios tree).
+    Invoke-Checked git @('-C', $Destination, 'clean', '-fdq')
     Invoke-Checked git @('-C', $Destination, 'submodule', 'update', '-q', '--init', '--recursive', '--depth', '1')
     Write-Host "$Destination at $(git -C $Destination rev-parse --short HEAD)"
 }
