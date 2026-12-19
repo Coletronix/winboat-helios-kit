@@ -182,7 +182,7 @@ index 92117977ab5..509d3846fd0 100644
  vn_relax_fini(struct vn_relax_state *state);
  
 diff --git a/src/virtio/vulkan/vn_query_pool.c b/src/virtio/vulkan/vn_query_pool.c
-index 383eea694b9..1f5c3ba9b9c 100644
+index 383eea694b9..693fe2abdc5 100644
 --- a/src/virtio/vulkan/vn_query_pool.c
 +++ b/src/virtio/vulkan/vn_query_pool.c
 @@ -305,8 +305,9 @@ vn_query_feedback_wait_ready(struct vn_device *dev,
@@ -197,12 +197,48 @@ index 383eea694b9..1f5c3ba9b9c 100644
              vn_relax_fini(&relax_state);
              return false;
           }
+@@ -333,12 +334,25 @@ vn_get_query_pool_feedback(VkDevice device,
+    if (flags & VK_QUERY_RESULT_WAIT_BIT) {
+       /* vn_query_feedback_wait_ready waits for a warn order */
+       if (!vn_query_feedback_wait_ready(dev, pool, firstQuery, queryCount)) {
++         /* A lost renderer can't answer: the call below would fail with
++          * VK_ERROR_OUT_OF_HOST_MEMORY (no reply), which D3D translators do
++          * not treat as device removal.
++          */
++         if (vn_instance_renderer_lost(dev->instance))
++            return vn_error(dev->instance, VK_ERROR_DEVICE_LOST);
+          /* Emit synchronous call to catch renderer device lost */
+          result = vn_get_query_pool_results(device, queryPool, firstQuery,
+                                             queryCount, pData, stride, flags);
++         if (vn_instance_renderer_lost(dev->instance))
++            return vn_error(dev->instance, VK_ERROR_DEVICE_LOST);
+          if (result == VK_ERROR_DEVICE_LOST) {
++#if DETECT_OS_WINDOWS
++            /* Report it: aborting would take DWM down with the device. */
++            return vn_error(dev->instance, VK_ERROR_DEVICE_LOST);
++#else
+             vn_log(dev->instance, "aborting on qfb device lost");
+             abort();
++#endif
+          }
+          if (result != VK_SUCCESS)
+             return result;
 diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
-index 3abfc4ea0da..acdc2221486 100644
+index 3abfc4ea0da..bb563e7de51 100644
 --- a/src/virtio/vulkan/vn_queue.c
 +++ b/src/virtio/vulkan/vn_queue.c
-@@ -1616,6 +1616,10 @@ helios_wait_for_timeline_value(VkDevice dev_handle,
-       if (result != VK_SUCCESS || current >= value)
+@@ -1613,9 +1613,19 @@ helios_wait_for_timeline_value(VkDevice dev_handle,
+       uint64_t current = 0;
+       result = vn_get_semaphore_counter_value(dev_handle, sem_handle,
+                                               &relax_state, &current);
+-      if (result != VK_SUCCESS || current >= value)
++      if (result != VK_SUCCESS) {
++         /* a lost renderer makes the probe fail with OUT_OF_HOST_MEMORY */
++         if (vn_instance_renderer_lost(dev->instance))
++            result = VK_ERROR_DEVICE_LOST;
++         break;
++      }
++      if (current >= value)
           break;
        vn_relax(&relax_state);
 +      if (vn_instance_renderer_lost(dev->instance)) {
@@ -212,7 +248,7 @@ index 3abfc4ea0da..acdc2221486 100644
     }
  
     vn_relax_fini(&relax_state);
-@@ -1888,6 +1892,13 @@ vn_queue_submit(struct vn_queue_submission *submit)
+@@ -1888,6 +1898,13 @@ vn_queue_submit(struct vn_queue_submission *submit)
      * - fence is an external fence
      * - has an external signal semaphore
      */
@@ -226,7 +262,21 @@ index 3abfc4ea0da..acdc2221486 100644
     phase_t0 = os_time_get_nano();
     result = vn_queue_submission_prepare_submit(submit);
     phase_prepare_ns = os_time_get_nano() - phase_t0;
-@@ -3033,6 +3044,8 @@ vn_update_sync_result(struct vn_device *dev,
+@@ -2948,8 +2965,13 @@ vn_get_fence_status(VkDevice dev_handle,
+             result = vn_call_vkGetFenceStatus(dev->primary_ring, dev_handle,
+                                               fence_handle);
+             if (result == VK_ERROR_DEVICE_LOST) {
++#if DETECT_OS_WINDOWS
++               /* Report it: aborting would take DWM down with the device. */
++               return VK_ERROR_DEVICE_LOST;
++#else
+                vn_log(dev->instance, "aborting on ffb device lost");
+                abort();
++#endif
+             }
+             if (result == VK_SUCCESS &&
+                 vn_feedback_get_status(fence->feedback.slot) != VK_SUCCESS) {
+@@ -3033,9 +3055,16 @@ vn_update_sync_result(struct vn_device *dev,
           result = VK_TIMEOUT;
        else
           vn_relax(relax_state);
@@ -235,6 +285,14 @@ index 3abfc4ea0da..acdc2221486 100644
        break;
     default:
        assert(result == VK_SUCCESS || result < 0);
++      /* synchronous probes fail with OUT_OF_HOST_MEMORY once the renderer
++       * is gone; report what actually happened
++       */
++      if (result < 0 && vn_instance_renderer_lost(dev->instance))
++         result = VK_ERROR_DEVICE_LOST;
+       break;
+    }
+ 
 diff --git a/src/virtio/vulkan/vn_renderer_helios.c b/src/virtio/vulkan/vn_renderer_helios.c
 index 18533cc8742..26ccd7c5df0 100644
 --- a/src/virtio/vulkan/vn_renderer_helios.c
@@ -316,7 +374,7 @@ index 18533cc8742..26ccd7c5df0 100644
     mtx_lock(&helios->dev_mutex);
     helios_ioctl_release_blob(helios, hbo->ctx_id, bo->res_id);
 diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
-index ca9b5f14aab..071bb8e870b 100644
+index ca9b5f14aab..42acdf516e6 100644
 --- a/src/virtio/vulkan/vn_ring.c
 +++ b/src/virtio/vulkan/vn_ring.c
 @@ -319,7 +319,8 @@ vn_ring_wait_seqno(struct vn_ring *ring, uint32_t seqno)
@@ -329,17 +387,61 @@ index ca9b5f14aab..071bb8e870b 100644
           vn_log(NULL, "vn_ring_wait_seqno: fatal/torn ring; abandoning wait "
                        "(seqno %u)", seqno);
  #if DETECT_OS_WINDOWS
-@@ -413,7 +414,8 @@ vn_ring_wait_space(struct vn_ring *ring, uint32_t size)
+@@ -396,14 +397,17 @@ vn_ring_has_space(const struct vn_ring *ring,
+    return false;
+ }
+ 
+-static uint32_t
+-vn_ring_wait_space(struct vn_ring *ring, uint32_t size)
++/* Returns false when the ring can never drain: the caller must not write.
++ * (vn_ring_has_space() leaves head unset on failure, and writing into a full
++ * ring would overwrite commands the host has not read yet.)
++ */
++static bool
++vn_ring_wait_space(struct vn_ring *ring, uint32_t size, uint32_t *out_head)
+ {
+    assert(size <= ring->buffer_size);
+ 
+-   uint32_t head;
+-   if (likely(vn_ring_has_space(ring, size, &head)))
+-      return head;
++   if (likely(vn_ring_has_space(ring, size, out_head)))
++      return true;
+ 
+    {
+       VN_TRACE_FUNC();
+@@ -413,9 +417,19 @@ vn_ring_wait_space(struct vn_ring *ring, uint32_t size)
           vn_relax_init(ring->instance, VN_RELAX_REASON_RING_SPACE);
        do {
           vn_relax(&relax_state);
 -         if (vn_ring_has_space(ring, size, &head)) {
-+         if (vn_ring_has_space(ring, size, &head) ||
-+             vn_instance_renderer_lost(ring->instance)) {
++         if (vn_ring_has_space(ring, size, out_head)) {
              vn_relax_fini(&relax_state);
-             return head;
+-            return head;
++            return true;
++         }
++         /* A TLS ring can go FATAL on its own while the primary ring (what
++          * vn_instance_renderer_lost() reads) stays alive.
++          */
++         if (unlikely((vn_ring_load_status(ring) &
++                       VK_RING_STATUS_FATAL_BIT_MESA) ||
++                      vn_instance_renderer_lost(ring->instance))) {
++            vn_relax_fini(&relax_state);
++            helios_ring_diag(ring, "fatal while waiting for ring space");
++            return false;
           }
-@@ -635,7 +637,8 @@ vn_ring_submit_internal(struct vn_ring *ring,
+       } while (true);
+    }
+@@ -629,13 +643,16 @@ vn_ring_submit_internal(struct vn_ring *ring,
+ 
+    for (uint32_t i = 0; i < cs->buffer_count; i++) {
+       const struct vn_cs_encoder_buffer *buf = &cs->buffers[i];
+-      cur_seqno = vn_ring_wait_space(ring, buf->committed_size);
++      if (unlikely(!vn_ring_wait_space(ring, buf->committed_size,
++                                       &cur_seqno)))
++         return false;
+       vn_ring_write_buffer(ring, buf->base, buf->committed_size);
+    }
  
     vn_ring_store_tail(ring);
     const VkRingStatusFlagsMESA status = vn_ring_load_status(ring);
@@ -349,3 +451,17 @@ index ca9b5f14aab..071bb8e870b 100644
        vn_log(NULL, "vn_ring_submit fatal status; reporting device lost");
  #if DETECT_OS_WINDOWS
        {
+@@ -851,6 +868,13 @@ vn_ring_submit_locked(struct vn_ring *ring,
+    const bool notify =
+       vn_ring_submit_internal(ring, submit.submit, submit.cs, &seqno);
+    if (unlikely(seqno == UINT32_MAX)) {
++      /* The submit never reached ring->submits, so retire will not drop its
++       * shmem references; do it here or every post-loss command leaks them.
++       */
++      struct vn_renderer *renderer = ring->instance->renderer;
++      for (uint32_t i = 0; i < submit.submit->shmem_count; i++)
++         vn_renderer_shmem_unref(renderer, submit.submit->shmems[i]);
++      list_add(&submit.submit->head, &ring->free_submits);
+       vn_ring_submission_cleanup(&submit);
+       return VK_ERROR_DEVICE_LOST;
+    }
