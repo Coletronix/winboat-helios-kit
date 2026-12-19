@@ -179,7 +179,9 @@ function Invoke-Native([scriptblock]$Command) {
     # removing an old driver's key), so collect it as text instead.
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    try { return (& $Command 2>&1 | ForEach-Object { "$_" }) -join "`r`n" } finally { $ErrorActionPreference = $old }
+    # LGIddInstall writes stderr as UTF-16 (_O_U16TEXT), which arrives here with a NUL after
+    # every character ("d e l e t e ..." in the log); drop the NULs.
+    try { return (& $Command 2>&1 | ForEach-Object { "$_" -replace "`0", '' }) -join "`r`n" } finally { $ErrorActionPreference = $old }
 }
 
 function Register-ReleaseConsoleTask {
