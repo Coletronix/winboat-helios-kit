@@ -371,17 +371,35 @@ Set-AutoLogon
 
 $st = Get-HeliosStatus
 if ($st -and $st.status -eq 'finished') {
-    Log 'Helios is already installed; installing Looking Glass.'
+    Log 'Helios is already installed.'
     $was = Join-Path $Root 'installed-build-id.txt'
     $id = Get-Setting 'Id'
+    $restart = $false
     if ($id -and (Test-Path -LiteralPath $was)) {
         $old = (Get-Content -LiteralPath $was -Raw).Trim()
         if ($old -ne $id) {
-            Log "Note: the installed Helios driver is from build $old, not $id. To update it, run $(Join-Path $Prebuilt 'HeliosSetup.exe') yourself."
+            # An earlier version of the kit installed it: update it in place. (Without
+            # --automatic, HeliosSetup re-applies over the existing install.)
+            Log "Updating the Helios driver from kit build $old to $id (the screen may flash)..."
+            $heliosLog = Join-Path $Root 'helios-setup.log'
+            $p = Start-Process -FilePath (Join-Path $Prebuilt 'HeliosSetup.exe') -ArgumentList '--silent', '--log', "`"$heliosLog`"" -Wait -PassThru
+            Log "HeliosSetup.exe exit code $($p.ExitCode)"
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+                if (Test-Path $heliosLog) { Get-Content $heliosLog -Tail 30 | ForEach-Object { Write-Host "  $_" } }
+                throw "Updating the Helios driver failed (exit $($p.ExitCode)); full log: $heliosLog"
+            }
+            $restart = $p.ExitCode -eq 3010
         }
+    } elseif ($id) {
+        Log "Note: this Helios driver wasn't installed by the kit, so it is left as it is. To replace it with the kit's build, run $(Join-Path $Prebuilt 'HeliosSetup.exe') yourself."
     }
+    Log 'Installing Looking Glass.'
     Install-LookingGlass
     Finish-Setup
+    if ($restart) {
+        Log 'Restarting Windows to finish the driver update.'
+        & shutdown.exe /r /t 60 /c 'WinBoat Helios: restarting in 1 minute to finish the driver update.'
+    }
     exit 0
 }
 

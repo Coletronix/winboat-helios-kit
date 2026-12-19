@@ -148,10 +148,16 @@ $version = (Select-String -Path (Join-Path $payload 'driver\helios_kmd_render.in
 $files = Get-ChildItem $Bundle -Recurse -File | ForEach-Object {
     [ordered]@{ path = $_.FullName.Substring($Bundle.Length + 1).Replace('\', '/'); sha256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash; size = $_.Length }
 }
+# The package id names the install folder (Program Files\Helios\<id>), and the installer
+# only replaces Mesa when the id changes: the driver version alone stays the same when
+# just the kit's patches change, so include a hash of this build's files.
+$sha = [Security.Cryptography.SHA256]::Create()
+$digest = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes((@($files | ForEach-Object { "$($_.path)=$($_.sha256)" }) -join "`n")))
+$packageId = "helios-$version-kit-" + ([BitConverter]::ToString($digest, 0, 4) -replace '-', '').ToLower()
 [ordered]@{
     schemaVersion = 1
     architecture = 'x64'
-    packageId = "helios-$version-kit"
+    packageId = $packageId
     version = $version
     publisher = 'WinBoat'   # must equal the INF provider
     signing = [ordered]@{ mode = 'test'; certificate = 'helios-dev-test.cer' }
