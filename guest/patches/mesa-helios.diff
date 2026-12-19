@@ -761,7 +761,7 @@ index 3abfc4ea0da..bb563e7de51 100644
     }
  
 diff --git a/src/virtio/vulkan/vn_renderer_helios.c b/src/virtio/vulkan/vn_renderer_helios.c
-index 18533cc8742..e4a030ebef0 100644
+index 18533cc8742..3a5c9e38d8b 100644
 --- a/src/virtio/vulkan/vn_renderer_helios.c
 +++ b/src/virtio/vulkan/vn_renderer_helios.c
 @@ -379,6 +379,11 @@ struct helios_bo {
@@ -786,7 +786,7 @@ index 18533cc8742..e4a030ebef0 100644
  
     struct vn_instance *instance;
  
-@@ -655,6 +663,221 @@ static _Thread_local uint32_t helios_calling_thread_ctx_id;
+@@ -655,6 +663,233 @@ static _Thread_local uint32_t helios_calling_thread_ctx_id;
  static SRWLOCK helios_current_renderer_lock = SRWLOCK_INIT;
  static struct helios *helios_current_renderer;
  
@@ -903,20 +903,32 @@ index 18533cc8742..e4a030ebef0 100644
 +   }
 +   LONG result = EXCEPTION_CONTINUE_SEARCH;
 +   if (e) {
-+      /* Only a range the KMD actually took away: a live view never faults. */
++      /* Only a range the KMD actually took away: a live view never faults.
++       * Either the range is free, or the KMD left it reserved for us (it
++       * backfills a stopped device's views, and only reserves them when the
++       * commit is refused): a private reservation starting at the view. */
 +      MEMORY_BASIC_INFORMATION mbi;
-+      const bool gone = VirtualQuery((void *)addr, &mbi, sizeof(mbi)) &&
-+                        mbi.State == MEM_FREE;
++      const bool queried = VirtualQuery((void *)addr, &mbi, sizeof(mbi)) != 0;
++      const bool reserved =
++         queried && mbi.State == MEM_RESERVE && mbi.Type == MEM_PRIVATE &&
++         (uintptr_t)mbi.AllocationBase == (e->start & ~(uintptr_t)0xFFF);
++      const bool gone = queried && (mbi.State == MEM_FREE || reserved);
 +      LONG prev = InterlockedCompareExchange(&e->patched, gone ? 1 : 0, 0);
 +      if (prev == 0 && gone) {
 +         void *mem = VirtualAlloc((void *)e->start, e->end - e->start,
-+                                  MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-+         if (mem == (void *)e->start) {
++                                  reserved ? MEM_COMMIT
++                                           : MEM_RESERVE | MEM_COMMIT,
++                                  PAGE_READWRITE);
++         /* a commit returns the page the range starts in */
++         const uintptr_t want =
++            reserved ? (e->start & ~(uintptr_t)0xFFF) : e->start;
++         if (mem && (uintptr_t)mem == want) {
 +            InterlockedExchange(&e->patched, 2);
 +            InterlockedExchange(&e->owner->mappings_lost, 1);
 +            result = EXCEPTION_CONTINUE_EXECUTION;
 +         } else {
-+            if (mem)
++            /* never release the KMD's reservation: it keeps the range ours */
++            if (mem && !reserved)
 +               VirtualFree(mem, 0, MEM_RELEASE);
 +            InterlockedExchange(&e->patched, 0);
 +         }
@@ -1008,7 +1020,7 @@ index 18533cc8742..e4a030ebef0 100644
  /* Open a diag log under C:\ProgramData\Helios. The restricted IddCx host
   * process (which loads this ICD via DXVK to open the IDD swapchain surface)
   * cannot write C:\Windows\Temp, so its ICD diag lines vanished. ProgramData is
-@@ -669,6 +892,18 @@ helios_diag_fopen(const char *name)
+@@ -669,6 +904,18 @@ helios_diag_fopen(const char *name)
     }
     char path[MAX_PATH];
     snprintf(path, sizeof(path), "C:\\ProgramData\\Helios\\%s", name);
@@ -1027,7 +1039,7 @@ index 18533cc8742..e4a030ebef0 100644
     return fopen(path, "a");
  }
  
-@@ -912,6 +1147,7 @@ helios_venus_memory_transfer_resource_ownership(VkDeviceMemory memory)
+@@ -912,6 +1159,7 @@ helios_venus_memory_transfer_resource_ownership(VkDeviceMemory memory)
  
     struct helios_bo *bo = (struct helios_bo *)mem->base_bo;
     bo->resource_released = true;
@@ -1035,7 +1047,7 @@ index 18533cc8742..e4a030ebef0 100644
     helios_diag("memory_transfer_resource_ownership mem=%p res=%u ctx=%u",
                 (void *)mem, mem->base_bo->res_id, bo->ctx_id);
     return mem->base_bo->res_id;
-@@ -3609,6 +3845,7 @@ vn_renderer_helios_external_memory_create(
+@@ -3609,6 +3857,7 @@ vn_renderer_helios_external_memory_create(
        /* The KMD atomically re-owns this resource id for the allocation.  The
         * BO must never send RELEASE_BLOB after this point. */
        bo->resource_released = true;
@@ -1043,7 +1055,7 @@ index 18533cc8742..e4a030ebef0 100644
        external->resource = create.hResource;
        external->allocation = allocation_info.hAllocation;
     } else {
-@@ -3616,6 +3853,7 @@ vn_renderer_helios_external_memory_create(
+@@ -3616,6 +3865,7 @@ vn_renderer_helios_external_memory_create(
           /* A successful call with incomplete output has still passed through
            * the KMD adoption path, so treat the BO lifetime as transferred. */
           bo->resource_released = true;
@@ -1051,7 +1063,7 @@ index 18533cc8742..e4a030ebef0 100644
           external->resource = create.hResource;
           external->allocation = allocation_info.hAllocation;
           helios_external_memory_destroy_locked(helios, external);
-@@ -4173,6 +4411,7 @@ helios_shmem_destroy_now(struct vn_renderer *renderer, struct vn_renderer_shmem
+@@ -4173,6 +4423,7 @@ helios_shmem_destroy_now(struct vn_renderer *renderer, struct vn_renderer_shmem
     struct helios *helios = (struct helios *)renderer;
     struct helios_shmem *hshmem = (struct helios_shmem *)shmem;
  
@@ -1059,7 +1071,7 @@ index 18533cc8742..e4a030ebef0 100644
     mtx_lock(&helios->dev_mutex);
     helios_ioctl_release_blob(helios, hshmem->ctx_id, shmem->res_id);
     mtx_unlock(&helios->dev_mutex);
-@@ -4250,6 +4489,7 @@ helios_shmem_create(struct vn_renderer *renderer, size_t size)
+@@ -4250,6 +4501,7 @@ helios_shmem_create(struct vn_renderer *renderer, size_t size)
     shmem->base.mmap_size = size;
     shmem->base.mmap_ptr = (void *)(uintptr_t)user_va;
     shmem->ctx_id = helios->ctx_id;
@@ -1067,7 +1079,7 @@ index 18533cc8742..e4a030ebef0 100644
  
     return &shmem->base;
  }
-@@ -4383,7 +4623,14 @@ helios_bo_create_from_resource_id(struct vn_renderer *renderer,
+@@ -4383,7 +4635,14 @@ helios_bo_create_from_resource_id(struct vn_renderer *renderer,
     bo->memory_flags = flags;
     bo->resource_released = true;
  
@@ -1083,7 +1095,7 @@ index 18533cc8742..e4a030ebef0 100644
        FILE *f = helios_diag_fopen("helios_icd_diag.log");
        if (f) {
           fprintf(f, "%lld pid=%lu import_resource ctx=%u res=%u size=%llu flags=0x%x\n",
-@@ -4424,6 +4671,7 @@ helios_bo_map(struct vn_renderer *renderer, struct vn_renderer_bo *_bo, void *pl
+@@ -4424,6 +4683,7 @@ helios_bo_map(struct vn_renderer *renderer, struct vn_renderer_bo *_bo, void *pl
        if (va) {
           bo->base.mmap_ptr = (void *)(uintptr_t)va;
           bo->map_cache = map_cache;
@@ -1091,7 +1103,7 @@ index 18533cc8742..e4a030ebef0 100644
           if (helios->perf.enabled) {
              switch (map_cache) {
              case HELIOS_MAP_CACHE_CACHED:
-@@ -4452,8 +4700,8 @@ helios_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *bo)
+@@ -4452,8 +4712,8 @@ helios_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *bo)
  {
     struct helios_bo *hbo = (struct helios_bo *)bo;
  
@@ -1102,7 +1114,7 @@ index 18533cc8742..e4a030ebef0 100644
  
     free(hbo);
     return true;
-@@ -4465,9 +4713,30 @@ helios_bo_release_resource(struct vn_renderer *renderer, struct vn_renderer_bo *
+@@ -4465,9 +4725,30 @@ helios_bo_release_resource(struct vn_renderer *renderer, struct vn_renderer_bo *
     struct helios *helios = (struct helios *)renderer;
     struct helios_bo *hbo = (struct helios_bo *)bo;
  
@@ -1134,7 +1146,7 @@ index 18533cc8742..e4a030ebef0 100644
     mtx_lock(&helios->dev_mutex);
     helios_ioctl_release_blob(helios, hbo->ctx_id, bo->res_id);
     mtx_unlock(&helios->dev_mutex);
-@@ -4979,6 +5248,7 @@ helios_destroy(struct vn_renderer *renderer, const VkAllocationCallbacks *alloc)
+@@ -4979,6 +5260,7 @@ helios_destroy(struct vn_renderer *renderer, const VkAllocationCallbacks *alloc)
     if (helios_current_renderer == helios)
        helios_current_renderer = NULL;
     ReleaseSRWLockExclusive(&helios_current_renderer_lock);
@@ -1142,7 +1154,7 @@ index 18533cc8742..e4a030ebef0 100644
  
     helios_perf_dump(helios);
     if (helios_perf_at_exit_renderer == helios)
-@@ -5059,6 +5329,9 @@ helios_destroy(struct vn_renderer *renderer, const VkAllocationCallbacks *alloc)
+@@ -5059,6 +5341,9 @@ helios_destroy(struct vn_renderer *renderer, const VkAllocationCallbacks *alloc)
     mtx_destroy(&helios->dev_mutex);
     free(helios->submit_buf);
  
@@ -1152,7 +1164,7 @@ index 18533cc8742..e4a030ebef0 100644
     vk_free(alloc, helios);
  }
  
-@@ -5220,6 +5493,9 @@ vn_renderer_create_helios(struct vn_instance *instance,
+@@ -5220,6 +5505,9 @@ vn_renderer_create_helios(struct vn_instance *instance,
     helios_current_renderer = helios;
     ReleaseSRWLockExclusive(&helios_current_renderer_lock);
  
