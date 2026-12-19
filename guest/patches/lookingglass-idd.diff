@@ -199,10 +199,36 @@ index 91512669..576d047c 100644
    HANDLE m_processorSerial = nullptr;
  
 diff --git a/idd/LGIdd/CSwapChainProcessor.cpp b/idd/LGIdd/CSwapChainProcessor.cpp
-index 38c04bb0..2240c622 100644
+index 38c04bb0..db07155a 100644
 --- a/idd/LGIdd/CSwapChainProcessor.cpp
 +++ b/idd/LGIdd/CSwapChainProcessor.cpp
-@@ -436,7 +436,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
+@@ -305,18 +305,13 @@ HRESULT CSwapChainProcessor::SetSwapChainDevice()
+    * (iddcx object teardown under a live call = list corruption failfast);
+    * NotifyBindingDone also restarts the stale-binding clock on success */
+   m_devContext->NotifyBindingStart();
+-  for (UINT attempt = 0; attempt < 5; ++attempt)
+-  {
+-    hr = IddCxSwapChainSetDevice(m_hSwapChain, &setDevice);
+-    if (SUCCEEDED(hr))
+-      break;
+-
+-    DEBUG_WARN_HR(hr, "IddCxSwapChainSetDevice attempt %u failed", attempt + 1);
+-    if (hr != DXGI_ERROR_ACCESS_LOST)
+-      break;
+-
+-    Sleep(100);
+-  }
++  /* exactly once per swapchain: a failed call (DXGI_ERROR_ACCESS_LOST while
++   * the OS is already re-assigning, e.g. right after a driver install) leaves
++   * IddCx's swapchain half-opened, and calling it again fail-fasts WUDFHost
++   * in IddSwapChain::Open (CloseHandle of a handle that is already gone,
++   * 0xC0000409). The thread exits instead; the OS assigns a new swapchain or
++   * the self-exit replug recovers. */
++  hr = IddCxSwapChainSetDevice(m_hSwapChain, &setDevice);
+   m_devContext->NotifyBindingDone();
+   if (FAILED(hr))
+   {
+@@ -436,7 +431,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
  
          hr = IddCxSwapChainReleaseAndAcquireSystemBuffer(m_hSwapChain, &buffer);
          if (hr != E_PENDING)
@@ -211,7 +237,7 @@ index 38c04bb0..2240c622 100644
              hr, meta.PresentationFrameNumber, meta.DirtyRectCount,
              sysBuffer.pBuffer, sysBuffer.Pitch);
          if (SUCCEEDED(hr))
-@@ -453,7 +453,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
+@@ -453,7 +448,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
  
          hr = IddCxSwapChainReleaseAndAcquireBuffer(m_hSwapChain, &buffer);
          if (hr != E_PENDING)
@@ -220,7 +246,7 @@ index 38c04bb0..2240c622 100644
              hr, buffer.MetaData.PresentationFrameNumber,
              buffer.MetaData.DirtyRectCount, buffer.MetaData.MoveRegionCount,
              buffer.MetaData.pSurface);
-@@ -477,7 +477,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
+@@ -477,7 +472,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
  
        hr = IddCxSwapChainReleaseAndAcquireBuffer2(m_hSwapChain, &acquireIn, &buffer);
        if (hr != E_PENDING)
@@ -229,7 +255,7 @@ index 38c04bb0..2240c622 100644
            hr, buffer.MetaData.PresentationFrameNumber,
            buffer.MetaData.DirtyRectCount, buffer.MetaData.pSurface);
        if (SUCCEEDED(hr))
-@@ -496,7 +496,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
+@@ -496,7 +491,7 @@ bool CSwapChainProcessor::SwapChainThreadCore()
  
        hr = IddCxSwapChainReleaseAndAcquireBuffer(m_hSwapChain, &buffer);
        if (hr != E_PENDING)
@@ -238,7 +264,7 @@ index 38c04bb0..2240c622 100644
            hr, buffer.MetaData.PresentationFrameNumber,
            buffer.MetaData.DirtyRectCount, buffer.MetaData.MoveRegionCount,
            buffer.MetaData.pSurface);
-@@ -511,7 +511,9 @@ bool CSwapChainProcessor::SwapChainThreadCore()
+@@ -511,7 +506,9 @@ bool CSwapChainProcessor::SwapChainThreadCore()
  
      if (hr == E_PENDING)
      {
@@ -249,7 +275,7 @@ index 38c04bb0..2240c622 100644
          DEBUG_INFO("IddCx swapchain pending (polls=%u, systemMemory=%u, legacyAcquire=1)",
            pendingPolls, swapChainInSystemMemory);
  
-@@ -840,7 +842,7 @@ bool CSwapChainProcessor::SwapChainNewFrameSystem(const IDDCX_SYSTEM_BUFFER_INFO
+@@ -840,7 +837,7 @@ bool CSwapChainProcessor::SwapChainNewFrameSystem(const IDDCX_SYSTEM_BUFFER_INFO
    m_nbDirtyRects = nbDirtyRects;
  
    const LONG frames = InterlockedIncrement(&m_systemFrameCount);
@@ -258,7 +284,7 @@ index 38c04bb0..2240c622 100644
      DEBUG_INFO("System-buffer frame %ld: %ux%u srcPitch=%u dstPitch=%u format=0x%x dirty=%u rows=%llu rowBytes=%llu",
        frames, sysBuffer.Width, sysBuffer.Height, sysBuffer.Pitch, buffer.pitch,
        sysBuffer.Format, nbDirtyRects, (unsigned long long)rows, (unsigned long long)rowBytes);
-@@ -905,7 +907,7 @@ bool CSwapChainProcessor::SwapChainNewFrameD3D11(ComPtr<IDXGIResource> acquiredB
+@@ -905,7 +902,7 @@ bool CSwapChainProcessor::SwapChainNewFrameD3D11(ComPtr<IDXGIResource> acquiredB
  
    D3D11_TEXTURE2D_DESC desc = {};
    texture->GetDesc(&desc);
@@ -267,7 +293,7 @@ index 38c04bb0..2240c622 100644
      desc.Width, desc.Height, desc.Format, desc.SampleDesc.Count,
      desc.SampleDesc.Quality, dirtyRectCount);
  
-@@ -1275,7 +1277,7 @@ bool CSwapChainProcessor::SwapChainNewFrameD3D11(ComPtr<IDXGIResource> acquiredB
+@@ -1275,7 +1272,7 @@ bool CSwapChainProcessor::SwapChainNewFrameD3D11(ComPtr<IDXGIResource> acquiredB
    }
  
    const LONG frames = InterlockedIncrement(&m_systemFrameCount);
