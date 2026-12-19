@@ -375,8 +375,17 @@ if ($st -and $st.status -eq 'finished') {
     $was = Join-Path $Root 'installed-build-id.txt'
     $id = Get-Setting 'Id'
     $restart = $false
-    if ($id -and (Test-Path -LiteralPath $was)) {
-        $old = (Get-Content -LiteralPath $was -Raw).Trim()
+    # Kit builds name their package helios-<version>-kit[-<hash>]; kits before
+    # installed-build-id.txt existed are recognised by that.
+    $old = $null
+    if (Test-Path -LiteralPath $was) { $old = (Get-Content -LiteralPath $was -Raw).Trim() }
+    else {
+        try {
+            $state = Get-Content -LiteralPath (Join-Path $env:ProgramData 'Helios\install-state.json') -Raw | ConvertFrom-Json
+            if ([string]$state.packageId -like 'helios-*-kit*') { $old = 'unknown (older kit)' }
+        } catch { }
+    }
+    if ($id -and $old) {
         if ($old -ne $id) {
             # An earlier version of the kit installed it: update it in place. (Without
             # --automatic, HeliosSetup re-applies over the existing install.)
