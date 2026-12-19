@@ -479,7 +479,8 @@ cmd_install() {
   bold "Waiting for Windows to finish (Ctrl+C to stop waiting; then run './install.sh finish' later)..."
   # A file Windows writes at the end. (Watching the shared memory isn't enough: a Looking
   # Glass display driver left over from an earlier install writes to it at every boot.)
-  rm -f "$GUEST_STAGE/failed.txt"
+  # (No stale failed.txt to clear: stage_guest made the folder fresh, and removing it here
+  # would lose a failure Windows already reported while the setup window was opening.)
   while [ ! -f "$GUEST_STAGE/done.txt" ]; do
     if [ -f "$GUEST_STAGE/failed.txt" ]; then
       scrub_stage_password
