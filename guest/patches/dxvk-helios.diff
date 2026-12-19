@@ -136,8 +136,8 @@ index cbcc3c6..e543dff 100644
 +    auto hl0 = dxvk::high_resolution_clock::now();
      m_frameLatencySignal->wait(m_frameId - GetActualFrameLatency());
 +    if (unlikely(heliosLog)) {
-+      static uint64_t sN = 0, sWaitUs = 0, sMaxUs = 0;
-+      static auto sT0 = hl0;
++      thread_local uint64_t sN = 0, sWaitUs = 0, sMaxUs = 0;  // per presenting thread: no shared statics
++      thread_local auto sT0 = hl0;
 +      auto hl1 = dxvk::high_resolution_clock::now();
 +      uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(hl1 - hl0).count();
 +      sN++; sWaitUs += us; sMaxUs = std::max(sMaxUs, us);
@@ -493,11 +493,11 @@ index 57f2289..f776b8d 100644
            status = vk->vkWaitSemaphores(vk->device(), &waitInfo, ~0ull);
            hostRetired = (status == VK_SUCCESS);
 +          if (unlikely(heliosQueueLog())) {
-+            static uint64_t sN = 0, sWaitUs = 0, sMaxWaitUs = 0, sMaxDepth = 0, sPresents = 0;
-+            static auto sT0 = dxvk::high_resolution_clock::now();
++            thread_local uint64_t sN = 0, sWaitUs = 0, sMaxWaitUs = 0, sMaxDepth = 0;  // one finish thread per device
++            thread_local auto sT0 = dxvk::high_resolution_clock::now();
 +            auto hw1 = dxvk::high_resolution_clock::now();
 +            uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(hw1 - hw0).count();
-+            uint64_t depth; { std::lock_guard<dxvk::mutex> l(m_mutex); depth = m_finishQueue.size(); }
++            uint64_t depth, submitDepth; { std::lock_guard<dxvk::mutex> l(m_mutex); depth = m_finishQueue.size(); submitDepth = m_submitQueue.size(); }
 +            sN++; sWaitUs += us; sMaxWaitUs = std::max(sMaxWaitUs, us); sMaxDepth = std::max(sMaxDepth, depth);
 +            if (hw1 - sT0 >= std::chrono::seconds(1)) {
 +              auto h0 = m_device->m_objects.memoryManager().getMemoryStats(0);
@@ -509,7 +509,7 @@ index 57f2289..f776b8d 100644
 +                unsigned(heliosMs / 3600000 % 24), unsigned(heliosMs / 60000 % 60),
 +                unsigned(heliosMs / 1000 % 60), unsigned(heliosMs % 1000));
 +              Logger::info(str::format(heliosTs, "Helios queue: retired=", sN, "/s waitAvg=", sWaitUs / std::max<uint64_t>(sN, 1),
-+                "us waitMax=", sMaxWaitUs, "us finishDepthMax=", sMaxDepth, " submitDepth=", m_submitQueue.size(),
++                "us waitMax=", sMaxWaitUs, "us finishDepthMax=", sMaxDepth, " submitDepth=", submitDepth,
 +                " heap0 used/alloc=", h0.memoryUsed >> 20, "/", h0.memoryAllocated >> 20,
 +                "MB heap1 used/alloc=", h1.memoryUsed >> 20, "/", h1.memoryAllocated >> 20, "MB live res/tex/srv=",
 +                g_heliosLive[0].load(), "/", g_heliosLive[1].load(), "/", g_heliosLive[2].load()));
