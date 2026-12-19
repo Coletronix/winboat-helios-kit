@@ -344,9 +344,16 @@ public static extern bool MoveFileEx(string existing, string replacement, int fl
     return $removed
 }
 
+function Clear-StaleHeliosRuntimes {
+    # Before Looking Glass is (re)installed: its new display host must not start while the
+    # old runtime is still registered, or it loads both and never brings up its device.
+    try { if (Remove-StaleHeliosRuntimes) { $script:StaleRemoved = $true } }
+    catch { Log "Could not clean up old Helios runtimes: $($_.Exception.Message)" }
+}
+
 function Finish-Setup {
-    $stale = $false
-    try { $stale = Remove-StaleHeliosRuntimes } catch { Log "Could not clean up old Helios runtimes: $($_.Exception.Message)" }
+    Clear-StaleHeliosRuntimes
+    $stale = [bool]$script:StaleRemoved
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Set-Content -LiteralPath (Join-Path $Root 'done.txt') -Value (Get-Date -Format o)
     Remove-Item -LiteralPath (Join-Path $Root 'restarts.txt') -ErrorAction SilentlyContinue
@@ -379,6 +386,7 @@ function Step {
     Log "Helios status: '$status'"
     switch ($status) {
         'finished' {
+            Clear-StaleHeliosRuntimes
             Install-LookingGlass
             Finish-Setup
             return
@@ -508,6 +516,7 @@ if ($st -and $st.status -eq 'finished') {
         Log "Note: this Helios driver wasn't installed by the kit, so it is left as it is. To replace it with the kit's build, run $(Join-Path $Prebuilt 'HeliosSetup.exe') yourself."
     }
     Log 'Installing Looking Glass.'
+    Clear-StaleHeliosRuntimes
     Install-LookingGlass
     Finish-Setup
     if ($restart -and -not $script:RestartScheduled) {
