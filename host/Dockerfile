@@ -69,10 +69,12 @@ RUN git init -q /src/qemu-helios \
     && git -C /src/qemu-helios checkout -q --detach FETCH_HEAD \
     && (git -C /src/qemu-helios submodule update -q --init --depth=1 third_party/Vulkan-Headers \
         || (mkdir -p /src/qemu-helios/third_party/Vulkan-Headers && cp -r /usr/include /src/qemu-helios/third_party/Vulkan-Headers/include))
-COPY patches/qemu-rcu-expedite-blob-unmap.patch patches/qemu-kvm-disable-slot-zap-all.patch /src/
+COPY patches/qemu-rcu-expedite-blob-unmap.patch patches/qemu-kvm-disable-slot-zap-all.patch \
+     patches/qemu-vhost-skip-gpu-hostmem.patch /src/
 RUN cd /src/qemu-helios \
     && patch -p1 < /src/qemu-rcu-expedite-blob-unmap.patch \
     && patch -p1 < /src/qemu-kvm-disable-slot-zap-all.patch \
+    && patch -p1 < /src/qemu-vhost-skip-gpu-hostmem.patch \
     && PKG_CONFIG_PATH=/opt/helios/lib/pkgconfig:/opt/helios/share/pkgconfig:/opt/helios/lib/x86_64-linux-gnu/pkgconfig ./configure \
       --prefix=/opt/helios --target-list=x86_64-softmmu --enable-kvm --enable-opengl \
       --enable-virglrenderer --enable-vnc --enable-spice --disable-docs --disable-gtk \

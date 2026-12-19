@@ -1,0 +1,28 @@
+diff --git a/hw/virtio/vhost.c b/hw/virtio/vhost.c
+index 371dca1..51e4e7c 100644
+--- a/hw/virtio/vhost.c
++++ b/hw/virtio/vhost.c
+@@ -639,6 +639,23 @@ static bool vhost_section(struct vhost_dev *dev, MemoryRegionSection *section)
+     if (memory_region_is_ram(mr) && !memory_region_is_rom(mr)) {
+         uint8_t dirty_mask = memory_region_get_dirty_log_mask(mr);
+         uint8_t handled_dirty;
++        MemoryRegion *c;
++
++        /*
++         * virtio-gpu host-visible memory (the hostmem BAR: its RAM
++         * background plus one subregion per mapped blob) is never a
++         * virtqueue/DMA target for another device. Each blob map splits
++         * the background, so with Venus the section count quickly passes
++         * the vhost kernel's max_mem_regions (64): every map/unmap then
++         * fails VHOST_SET_MEM_TABLE with E2BIG and logs an error while
++         * holding the BQL. Keep these sections out of vhost's table.
++         */
++        for (c = mr; c; c = c->container) {
++            if (!strcmp(memory_region_name(c), "virtio-gpu-hostmem")) {
++                trace_vhost_reject_section(mr->name, 4);
++                return false;
++            }
++        }
+ 
+         /*
+          * Kernel based vhost doesn't handle any block which is doing
