@@ -90,9 +90,13 @@ static void hookSwapChain(void* sc);
 
 static void logf(const char* fmt, ...) {
   if (!g_log) return;
+  // One line at a time: several threads (and swapchains) log.
+  static SRWLOCK logLock = SRWLOCK_INIT;
+  AcquireSRWLockExclusive(&logLock);
   SYSTEMTIME st; GetSystemTime(&st);
   fprintf(g_log, "%02u:%02u:%02u.%03u ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
   va_list ap; va_start(ap, fmt); vfprintf(g_log, fmt, ap); va_end(ap); fflush(g_log);
+  ReleaseSRWLockExclusive(&logLock);
 }
 
 static void init() {
@@ -208,20 +212,37 @@ static HRESULT STDMETHODCALLTYPE Hook_ResizeBuffers(IDXGISwapChain* sc, UINT cou
   return hr;
 }
 
+// Each swapchain gets its own pacing slot: one shared deadline made two
+// swapchains (or two threads) split the cap between them.
+struct PaceSlot { IDXGISwapChain* sc; LONGLONG next; };
+static PaceSlot g_pace[8];
+static SRWLOCK g_paceLock = SRWLOCK_INIT;
+
 static HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
   if (g_fpsCap > 0 && !(flags & DXGI_PRESENT_TEST)) {
-    static LARGE_INTEGER freq, next;
+    static LARGE_INTEGER freq;
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    LARGE_INTEGER t; QueryPerformanceCounter(&t);
     const LONGLONG per = (LONGLONG)(freq.QuadPart / g_fpsCap);
-    if (!next.QuadPart || next.QuadPart < t.QuadPart - per) next = t;
+    LARGE_INTEGER t; QueryPerformanceCounter(&t);
+    // Claim this swapchain's next deadline (reusing the oldest slot if full).
+    AcquireSRWLockExclusive(&g_paceLock);
+    PaceSlot* slot = nullptr;
+    for (PaceSlot& p : g_pace) if (p.sc == sc) { slot = &p; break; }
+    if (!slot) {
+      slot = &g_pace[0];
+      for (PaceSlot& p : g_pace) if (!p.sc || p.next < slot->next) slot = &p;
+      slot->sc = sc; slot->next = 0;
+    }
+    if (!slot->next || slot->next < t.QuadPart - per) slot->next = t.QuadPart;
+    const LONGLONG due = slot->next;
+    slot->next += per;
+    ReleaseSRWLockExclusive(&g_paceLock);
     for (;;) {
       QueryPerformanceCounter(&t);
-      LONGLONG left = next.QuadPart - t.QuadPart;
+      LONGLONG left = due - t.QuadPart;
       if (left <= 0) break;
       if (left * 1000 / freq.QuadPart > 2) Sleep(1);
     }
-    next.QuadPart += per;
   }
   return g_origPresent(sc, sync, flags);
 }
