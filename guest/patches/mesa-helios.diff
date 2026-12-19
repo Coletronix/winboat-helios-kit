@@ -1,3 +1,29 @@
+diff --git a/src/gallium/frontends/wgl/stw_pixelformat.c b/src/gallium/frontends/wgl/stw_pixelformat.c
+index c47cdfb2088..a73bb530e80 100644
+--- a/src/gallium/frontends/wgl/stw_pixelformat.c
++++ b/src/gallium/frontends/wgl/stw_pixelformat.c
+@@ -86,12 +86,20 @@ stw_pf_color[] = {
+    { PIPE_FORMAT_B5G5R5A1_UNORM,     { 5,  5,  5,  1}, {10,  5,  0, 15} },
+    { PIPE_FORMAT_B4G4R4A4_UNORM,     { 4,  4,  4,  4}, {16,  4,  0, 12} },
+    /* HDR bit depths */
+-   { PIPE_FORMAT_R16G16B16A16_FLOAT, {16, 16, 16, 16}, { 0, 16, 32, 48 }},
+    { PIPE_FORMAT_R10G10B10A2_UNORM,  {10, 10, 10,  2}, { 0, 10, 20, 30} },
+ };
+ 
++/* Helios: the half-float format is pbuffer-only. A PFD's cColorBits leaves
++ * alpha out (8888 is 24, R16G16B16A16 is 48), and Windows' ChoosePixelFormat
++ * prefers at least the requested depth, so the common cColorBits = 32 request
++ * landed on the float format. Zink on the Helios Win32 WSI cannot present a
++ * half-float swapchain ("CreateSwapchainKHR failed with
++ * VK_ERROR_FORMAT_NOT_SUPPORTED"), so every such window fell back to the
++ * slower copy present with an unclamped float framebuffer. Vendor drivers
++ * expose float formats only through WGL_ARB_pixel_format_float too. */
+ static const struct stw_pf_color_info
+ stw_pf_color_extended[] = {
++   { PIPE_FORMAT_R16G16B16A16_FLOAT, {16, 16, 16, 16}, { 0, 16, 32, 48 }},
+    { PIPE_FORMAT_R32G32B32A32_FLOAT, {32, 32, 32, 32}, {0, 32, 64, 96} }
+ };
+ 
 diff --git a/src/virtio/vulkan/meson.build b/src/virtio/vulkan/meson.build
 index 3cd058b389e..5fba9f2dc71 100644
 --- a/src/virtio/vulkan/meson.build
