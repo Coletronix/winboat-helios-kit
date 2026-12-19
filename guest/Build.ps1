@@ -24,7 +24,10 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
 $pins = @{}
-foreach ($line in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'pins.txt')) {
+# install.sh stages pins.txt next to this script; in a kit checkout it is one level up.
+$pinsPath = Join-Path $PSScriptRoot 'pins.txt'
+if (-not (Test-Path -LiteralPath $pinsPath)) { $pinsPath = Join-Path (Split-Path $PSScriptRoot) 'pins.txt' }
+foreach ($line in Get-Content -LiteralPath $pinsPath) {
     if ($line -match '^\s*([A-Z0-9_]+)=(.*)$') { $pins[$Matches[1]] = $Matches[2].Trim() }
 }
 $Src = Join-Path $Root 'src'
@@ -86,9 +89,15 @@ Get-Checkout $pins.HELIOS_REPO $pins.HELIOS_REF $Helios
 # DXVK, vkd3d-proton (inside the Helios tree), Mesa, venus-protocol, winboat-devenv.
 # Reset DXVK first: a plain checkout keeps the previous run's patch.
 $dxvk = Join-Path $Helios 'dxvk-helios'
-if (Test-Path -LiteralPath (Join-Path $dxvk '.git')) { Invoke-Checked git @('-C', $dxvk, 'checkout', '-q', '--force', 'HEAD') }
-# Same for Mesa, which Get-PinnedSources checks out without --force.
-if (Test-Path -LiteralPath (Join-Path $Mesa '.git')) { Invoke-Checked git @('-C', $Mesa, 'checkout', '-q', '--force', 'HEAD') }
+# Same for Mesa, which Get-PinnedSources checks out without --force and without
+# checking the result: an untracked file left by an earlier patch that the new
+# pin adds would make that checkout fail silently and build the old commit.
+foreach ($repo in $dxvk, $Mesa) {
+    if (Test-Path -LiteralPath (Join-Path $repo '.git')) {
+        Invoke-Checked git @('-C', $repo, 'checkout', '-q', '--force', 'HEAD')
+        Invoke-Checked git @('-C', $repo, 'clean', '-fdq')
+    }
+}
 Invoke-Script (Join-Path $Helios 'ci\windows\local\Get-PinnedSources.ps1') @('-HeliosRoot', $Helios, '-SourceRoot', $Src)
 # The kit's driver changes: D3D11 present pacing in the UMD forwarder and DXVK,
 # and Mesa unmapping adopted (exportable) memory on free - without it every
@@ -220,10 +229,19 @@ if ($LASTEXITCODE) {
 }
 $ivOut = Join-Path $lgOut 'ivshmem'
 New-Item -ItemType Directory -Force $ivOut | Out-Null
+$ivRefreshed = $false
 foreach ($ext in 'sys', 'cat', 'inf') {
     $file = Join-Path $ivDir "ivshmem\ivshmem.$ext"
     $expected = $pins["IVSHMEM_$($ext.ToUpper())_SHA256"]
     $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+    if ($actual -ne $expected -and -not $ivRefreshed) {
+        # pins.txt may have moved to a newer IVSHMEM release than the saved download.
+        Write-Host 'The saved IVSHMEM download does not match pins.txt; downloading it again'
+        Get-Ivshmem
+        Invoke-Checked tar.exe @('-xzf', $ivTar, '-C', $ivDir)
+        $ivRefreshed = $true
+        $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+    }
     if ($actual -ne $expected) { throw "ivshmem.$ext does not match pins.txt (got $actual); the download changed" }
     Copy-Item -LiteralPath $file $ivOut
 }
@@ -239,7 +257,7 @@ foreach ($arch in 'x64', 'x86') {
     $dir = Join-Path $flipOut $arch
     $obj = Join-Path $BuildRoot "flipshim-$arch"
     New-Item -ItemType Directory -Force $dir, $obj | Out-Null
-    Invoke-Checked cl.exe @('/nologo', '/O2', '/EHsc', '/MT', '/W3', '/LD', $flipSrc, "/Fo$obj\", "/Fe$dir\dxgi.dll", '/link', 'dxguid.lib')
+    Invoke-Checked cl.exe @('/nologo', '/O2', '/EHsc', '/MT', '/W3', '/LD', $flipSrc, "/Fo$obj\flipshim.obj", "/Fe$dir\dxgi.dll", '/link', 'dxguid.lib')
     Remove-Item (Join-Path $dir 'dxgi.exp'), (Join-Path $dir 'dxgi.lib') -ErrorAction SilentlyContinue
 }
 Copy-Item (Join-Path $PSScriptRoot 'flipshim\README.txt') $flipOut
