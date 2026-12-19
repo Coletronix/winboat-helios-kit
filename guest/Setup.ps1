@@ -198,6 +198,12 @@ function Install-LookingGlass {
     Log 'Installing the IVSHMEM driver (shared memory for Looking Glass)'
     $out = Invoke-Native { & pnputil.exe /add-driver (Join-Path $Prebuilt 'LookingGlass\ivshmem\ivshmem.inf') /install }
     Log $out.Trim()
+    # pnputil's exit code also flags harmless cases (already installed), so check the device.
+    $iv = Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.HardwareID -match 'VEN_1AF4&DEV_1110' }
+    if (-not $iv) { throw 'there is no IVSHMEM device (the shared memory for Looking Glass); check the WinBoat container arguments' }
+    if (-not ($iv | Where-Object { $_.Status -eq 'OK' -and $_.Service -eq 'IVSHMEM' })) {
+        throw ("the IVSHMEM driver did not install (device status: {0}); see the pnputil output above" -f (($iv | ForEach-Object { $_.Status }) -join ', '))
+    }
 
     Log 'Installing the Looking Glass display driver'
     if (Test-Path -LiteralPath (Join-Path $LgDir 'LGIddInstall.exe')) {
