@@ -450,6 +450,11 @@ cmd_install() {
     [ "$RES_GIVEN" = 1 ] && warn "--resolution only takes effect during the Windows part; change it in Windows' display settings instead"
     recreate "new settings"
     stage_guest nopassword
+    if [ -z "$GUEST_PREBUILT" ]; then
+      # No saved Windows build for this kit version: Windows still has the old drivers.
+      info "To update the Windows drivers to this kit version too, run this in Windows (Win+R)"
+      info "after saving your work:  $(guest_unc)\\Setup.cmd"
+    fi
     cmd_finish
     return
   fi

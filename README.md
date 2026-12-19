@@ -106,6 +106,14 @@ with the builder's own test certificate, and Windows' test-signing mode gets tur
   driver lacks some 96-bit texture formats that Direct3D 12 requires. Direct3D 11, OpenGL and Vulkan work.
 - OpenCL isn't included (its driver, CLVK, isn't built by the kit yet).
 
+## Updating
+
+With a newer version of the kit, run its `./install.sh` again. On Linux that updates the host image,
+the viewer and the container settings; the Windows drivers stay as they are. To update those too,
+run `Setup.cmd` again in Windows (Win+R, `\\host.lan\Data\winboat-helios-guest\Setup.cmd`). It builds
+the new drivers, then replaces the installed ones. Save your work and close programs first: replacing
+the GPU driver closes everything that uses the GPU, and the screen goes black for a moment.
+
 ## If something goes wrong
 
 - `./install.sh status` shows what's set up.
