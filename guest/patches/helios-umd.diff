@@ -1,3 +1,88 @@
+diff --git a/umd/bridge/dxvk_bridge.cpp b/umd/bridge/dxvk_bridge.cpp
+index 2ca4965..f7fc9e6 100644
+--- a/umd/bridge/dxvk_bridge.cpp
++++ b/umd/bridge/dxvk_bridge.cpp
+@@ -1084,12 +1084,13 @@ bool HeliosDxvkDevice::rotate_resource_backings(
+ 
+       // Drain-cost telemetry (measure-first, PSC WS2): same key and format as
+       // the old whole-device drain so before/after numbers compare directly.
+-      // One log line per 32 rotations.
++      // One sample per 32 rotations; worth_logging() decides which are written.
+       {
+         LARGE_INTEGER qpcT1;
+         QueryPerformanceCounter(&qpcT1);
+         static PeriodicStat s_drainStat(32u);
+-        if (const auto sample = s_drainStat.record(qpc_elapsed_us(qpcFreq, qpcT0, qpcT1))) {
++        const auto sample = s_drainStat.record(qpc_elapsed_us(qpcFreq, qpcT0, qpcT1));
++        if (sample && s_drainStat.worth_logging(*sample, 1000u)) {
+           char msg[128];
+           std::snprintf(msg, sizeof(msg),
+                         "rotate-perf: n=%u drain_avg_us=%llu drain_max_us=%llu",
+@@ -1511,7 +1512,8 @@ std::int32_t HeliosDxvkDevice::present_frame_gate(std::uint32_t timeout_us,
+     if (!completed)
+       s_gateTimeouts.fetch_add(1, std::memory_order_relaxed);
+     static PeriodicStat s_gateStat(128u);
+-    if (const auto sample = s_gateStat.record(qpc_elapsed_us(qpcFreq, qpcT0, qpcT1))) {
++    const auto sample = s_gateStat.record(qpc_elapsed_us(qpcFreq, qpcT0, qpcT1));
++    if (sample && (!completed || s_gateStat.worth_logging(*sample, 4000u))) {
+       // The existing keys keep their names, order and format so before/after
+       // runs compare directly; `failed` and `noctx` are APPENDED. R826.
+       char msg[220];
+diff --git a/umd/src/forward.rs b/umd/src/forward.rs
+index eb72c69..c4fca62 100644
+--- a/umd/src/forward.rs
++++ b/umd/src/forward.rs
+@@ -138,6 +138,12 @@ pub(super) static COPY_REGION_LOG_COUNT: LogThrottle = LogThrottle::new();
+ pub(super) static MAP_LOG_COUNT: LogThrottle = LogThrottle::new();
+ pub(super) static SHADER_BIND_LOG_COUNT: LogThrottle = LogThrottle::new();
+ pub(super) static SHADER_SET_LOG_COUNT: LogThrottle = LogThrottle::new();
++/// Per-object creation evidence (shader code header, signature dumps, input
++/// layouts, VS variants). These were unconditional `log_error!`s: a game
++/// streaming shaders wrote several lines per object for the life of the
++/// process, which is exactly the per-op traffic `log_error!` forbids.
++pub(super) static SHADER_CREATE_LOG_COUNT: LogThrottle = LogThrottle::new();
++pub(super) static LAYOUT_CREATE_LOG_COUNT: LogThrottle = LogThrottle::new();
+ pub(super) static SRV_CREATE_LOG_COUNT: LogThrottle = LogThrottle::new();
+ pub(super) static SRV_BIND_LOG_COUNT: LogThrottle = LogThrottle::new();
+ pub(super) static DRAW_LOG_COUNT: LogThrottle = LogThrottle::new();
+diff --git a/umd/src/forward/layout.rs b/umd/src/forward/layout.rs
+index 689218e..95900d6 100644
+--- a/umd/src/forward/layout.rs
++++ b/umd/src/forward/layout.rs
+@@ -376,13 +376,15 @@ pub(crate) unsafe fn bind_input_layout(h: Hdevice) {
+                 Ok(()) => match il {
+                     Some(l) => {
+                         let raw = l.into_raw() as usize;
+-                        log_error!(
++                        if LAYOUT_CREATE_LOG_COUNT.first_n(256).is_some() {
++                            log_error!(
+                             "DDI CreateInputLayout ok: layout=0x{:x} vs=0x{:x} elems={} raw=0x{:x}",
+                             lp,
+                             vp,
+                             descs.len(),
+                             raw
+                         );
++                        }
+                         // Insert-race arm: under FREETHREADED caps two threads
+                         // can miss and create concurrently. The loser releases
+                         // its layout and binds the winner's — never leak, never
+@@ -605,10 +607,12 @@ pub(crate) unsafe fn create_vs_input_variant(
+         words.as_ptr(),
+         words.len(),
+     );
+-    log_error!(
+-        "VS input-class variant: vs=0x{vp:x} classes={:?} -> raw=0x{raw:x}",
+-        classes.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>()
+-    );
++    if raw == 0 || LAYOUT_CREATE_LOG_COUNT.first_n(256).is_some() {
++        log_error!(
++            "VS input-class variant: vs=0x{vp:x} classes={:?} -> raw=0x{raw:x}",
++            classes.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>()
++        );
++    }
+     raw
+ }
+ 
 diff --git a/umd/src/forward/present.rs b/umd/src/forward/present.rs
 index 990ea69..4a44f7e 100644
 --- a/umd/src/forward/present.rs
@@ -72,6 +157,39 @@ index 990ea69..4a44f7e 100644
      if arg.is_null() {
          probe_early_refusal(
              PresentBoundaryEntry::Present1Multi,
+diff --git a/umd/src/forward/shaders.rs b/umd/src/forward/shaders.rs
+index 9745327..75c6173 100644
+--- a/umd/src/forward/shaders.rs
++++ b/umd/src/forward/shaders.rs
+@@ -49,6 +49,9 @@ pub(crate) unsafe fn log_shader_code(kind: &str, code: *const u32, len: usize) {
+     let d2 = *code.add(2);
+     let d3 = *code.add(3);
+     let is_dxbc = d0 == u32::from_le_bytes(*b"DXBC");
++    if SHADER_CREATE_LOG_COUNT.first_n(256).is_none() {
++        return;
++    }
+     log_error!(
+         "DDI {kind}: shader len={} dxbc={} tokens={:08x} {:08x} {:08x} {:08x}",
+         len,
+@@ -493,6 +496,9 @@ pub(crate) unsafe fn log_tess_sig_summary(name: &str, sig_words: &[u32]) {
+     let Some(block) = SigBlock::tess(sig_words) else {
+         return;
+     };
++    if SHADER_CREATE_LOG_COUNT.first_n(256).is_none() {
++        return;
++    }
+     let n_in = block.n_in();
+     let n_out = block.n_out();
+     let n_patch = block.n_patch().unwrap_or(0);
+@@ -541,7 +547,7 @@ pub(crate) unsafe fn create_shader_11_1_common(
+     let bytes = core::slice::from_raw_parts(code as *const u8, len);
+     let dxvk = &dev.dxvk;
+     let sig_words = flatten_stage_io_signatures(sig);
+-    {
++    if SHADER_CREATE_LOG_COUNT.first_n(256).is_some() {
+         // Evidence line for the Input-08733 investigation: dump each input
+         // entry's (register, mask, component type) — comptype 0 (UNKNOWN)
+         // falls back to float32 in the bridge, which is UB against SINT
 diff --git a/umd/src/forward/state.rs b/umd/src/forward/state.rs
 index 312ebef..93d0c5a 100644
 --- a/umd/src/forward/state.rs
@@ -250,8 +368,41 @@ index 686dca9..46d9ac4 100644
      release_com(h_srv);
  }
  
+diff --git a/umd_common/bridge/bridge_util.h b/umd_common/bridge/bridge_util.h
+index b7c7244..1701e7e 100644
+--- a/umd_common/bridge/bridge_util.h
++++ b/umd_common/bridge/bridge_util.h
+@@ -43,6 +43,20 @@ public:
+   // and `(n & 127u) == 0`, and keeping the mask form keeps that cadence exact.
+   explicit constexpr PeriodicStat(std::uint32_t period) : mask_(period - 1u) {}
+ 
++  // Which samples become log lines. Every sample used to, so a 60 Hz dwm wrote
++  // a rotate-perf line every half second for its whole lifetime (one boot's
++  // dwm reached 5.4 MB / 52k lines, and an open log is never age-pruned).
++  // Now: the first kWarmupLines samples, then one in kSteadyEvery, plus EVERY
++  // sample whose max reaches `spike_us` -- the spikes are the only lines
++  // anyone reads. `n` is cumulative, so gaps between printed lines show the
++  // skipped samples.
++  static constexpr std::uint32_t kWarmupLines = 64u;
++  static constexpr std::uint32_t kSteadyEvery = 64u;
++  bool worth_logging(const Sample& sample, std::uint64_t spike_us) {
++    const std::uint32_t k = lines_.fetch_add(1, std::memory_order_relaxed);
++    return k < kWarmupLines || (k % kSteadyEvery) == 0 || sample.max_us >= spike_us;
++  }
++
+   // Record one measurement. Returns the sample to log when this call lands on
+   // the period boundary, resetting the running max exactly as both sites did.
+   std::optional<Sample> record(std::uint64_t us) {
+@@ -67,6 +81,7 @@ private:
+   std::atomic<std::uint64_t> total_us_{0};
+   std::atomic<std::uint64_t> max_us_{0};
+   std::atomic<std::uint32_t> count_{0};
++  std::atomic<std::uint32_t> lines_{0};
+ };
+ 
+ // Microseconds between two QueryPerformanceCounter reads. Both telemetry
 diff --git a/umd_common/src/log.rs b/umd_common/src/log.rs
-index 7509f85..e31fbac 100644
+index 7509f85..8844e89 100644
 --- a/umd_common/src/log.rs
 +++ b/umd_common/src/log.rs
 @@ -121,6 +121,7 @@ pub fn umd_log_path() -> &'static std::path::Path {
@@ -262,7 +413,7 @@ index 7509f85..e31fbac 100644
          dir.join(format!(
              "{}-{}.log",
              BASENAME.get().copied().unwrap_or("umd"),
-@@ -129,6 +130,46 @@ pub fn umd_log_path() -> &'static std::path::Path {
+@@ -129,6 +130,52 @@ pub fn umd_log_path() -> &'static std::path::Path {
      })
  }
  
@@ -272,8 +423,8 @@ index 7509f85..e31fbac 100644
 +/// `umd12-<pid>.log` (and `umd12-<pid>-vkd3d.log`) behind, and nothing removed
 +/// them: a week of normal desktop use left ~1,200 files and 180 MB. Only about
 +/// one process in eight does the sweep, so the directory listing stays off
-+/// most device creations. A file still open in a live process cannot be
-+/// deleted (no FILE_SHARE_DELETE) and is simply skipped.
++/// most device creations. Only files untouched for a week qualify, so a live
++/// process's log is never a candidate.
 +fn prune_old_logs(dir: &std::path::Path) {
 +    const MAX_AGE: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 +    if std::process::id() % 8 != 0 {
@@ -286,12 +437,18 @@ index 7509f85..e31fbac 100644
 +    for entry in entries.flatten() {
 +        let name = entry.file_name();
 +        let Some(name) = name.to_str() else { continue };
-+        // umd-<pid>.log, umd12-<pid>.log, umd12-<pid>-vkd3d.log
++        // umd-<pid>.log, umd12-<pid>.log, umd12-<pid>-vkd3d.log, and the
++        // `.old` files roll_if_large leaves behind.
 +        let Some(rest) = name.strip_prefix("umd") else { continue };
 +        let rest = rest.strip_prefix("12").unwrap_or(rest);
 +        let Some(rest) = rest.strip_prefix('-') else { continue };
 +        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-+        if digits == 0 || !matches!(&rest[digits..], ".log" | "-vkd3d.log") {
++        if digits == 0
++            || !matches!(
++                &rest[digits..],
++                ".log" | "-vkd3d.log" | ".log.old" | "-vkd3d.log.old"
++            )
++        {
 +            continue;
 +        }
 +        let old = entry
@@ -309,3 +466,60 @@ index 7509f85..e31fbac 100644
  /// The unconditional log writer.
  ///
  /// DO NOT CALL DIRECTLY — it is `#[deprecated]` purely as an internal marker so
+@@ -156,6 +203,56 @@ pub fn log_line(message: &str) {
+                 message
+             );
+         }
++        roll_if_large(&mut slot);
++    }
++}
++
++/// Size cap for one live log file. Past it the file is renamed to
++/// `<name>.old` (replacing any previous one) and a fresh file is started.
++const ROLL_BYTES: u64 = 8 * 1024 * 1024;
++
++/// Lines written since the last size check. Checked every 256 lines so the
++/// cost is one `GetFileInformationByHandle` per 256 writes.
++static LINES_SINCE_CHECK: AtomicUsize = AtomicUsize::new(0);
++
++/// Keep a long-lived process's log bounded.
++///
++/// The age prune in [`prune_old_logs`] never reaches a file that is still
++/// being written, and every 1-in-N sampled line is still unbounded over a
++/// process lifetime: one boot's dwm wrote a 5.4 MB `umd-<pid>.log`. Rolling
++/// keeps the newest ~8-16 MB, which is the part anyone reads after a stall.
++///
++/// Runs under the writer mutex, so no other `log_line` races the reopen. The
++/// handle is dropped BEFORE the rename: the C++ bridges' `_fsopen` handles are
++/// per-line and short-lived, so a rename that loses that race just fails and
++/// is retried at the next check.
++fn roll_if_large(slot: &mut Option<std::fs::File>) {
++    if LINES_SINCE_CHECK.fetch_add(1, Ordering::Relaxed) % 256 != 255 {
++        return;
++    }
++    let Some(len) = slot.as_ref().and_then(|f| f.metadata().ok()).map(|m| m.len()) else {
++        return;
++    };
++    if len < ROLL_BYTES {
++        return;
++    }
++    let path = umd_log_path();
++    let mut old = path.as_os_str().to_owned();
++    old.push(".old");
++    *slot = None;
++    let renamed = std::fs::rename(path, &old).is_ok();
++    *slot = std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
++    if renamed {
++        if let Some(f) = slot.as_mut() {
++            let _ = writeln!(
++                f,
++                "[pid={} tid={}] log rolled at {} bytes; earlier lines (incl. the UMD module: header) are in {}",
++                std::process::id(),
++                current_thread_id(),
++                len,
++                std::path::Path::new(&old).display()
++            );
++        }
+     }
+ }
+ 
